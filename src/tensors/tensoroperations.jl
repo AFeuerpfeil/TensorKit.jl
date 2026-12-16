@@ -224,7 +224,7 @@ TO.tensorcost(t::AbstractTensorMap, i::Int) = dim(space(t, i))
 Return the updated `tdst`, which is the result of adding `α * tsrc` to `tdst` after permuting
 the indices of `tsrc` according to `(p₁, p₂)` and furthermore tracing the indices in `q₁` and `q₂`.
 """
-@propagate_inbounds function trace_permute!(
+@noinline function trace_permute!(
         tdst::AbstractTensorMap,
         tsrc::AbstractTensorMap, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
         α::Number, β::Number, backend = TO.DefaultBackend()
@@ -368,6 +368,20 @@ function contract!(
     return _contract!(C, A′, pA′, conjA′, B′, pB′, conjB′, pAB, α, β, backend, allocator)
 end
 
+@inline function _dispatch_blas_contract!(
+        C, A, pA, conjA::Bool, B, pB, conjB::Bool, pAB, α, β, backend, allocator
+    )
+    if !conjA && !conjB
+        return blas_contract!(C, A, pA, B, pB, pAB, α, β, backend, allocator)
+    elseif conjA && !conjB
+        return blas_contract!(C, adjoint(A), adjointtensorindices(A, pA), B, pB, pAB, α, β, backend, allocator)
+    elseif !conjA && conjB
+        return blas_contract!(C, A, pA, adjoint(B), adjointtensorindices(B, pB), pAB, α, β, backend, allocator)
+    else
+        return blas_contract!(C, adjoint(A), adjointtensorindices(A, pA), adjoint(B), adjointtensorindices(B, pB), pAB, α, β, backend, allocator)
+    end
+end
+
 function _contract!(
         C::AbstractTensorMap,
         A::AbstractTensorMap, pA::Index2Tuple, conjA::Bool,
@@ -377,9 +391,6 @@ function _contract!(
     )
     length(pA[2]) == length(pB[1]) ||
         throw(IndexError("number of contracted indices does not match"))
-    TC = scalartype(C)
-    αn = _normalize_scalar(TC, α)
-    βn = _normalize_scalar(TC, β)
 
     @timeit_debug GLOBAL_TIMER "contract!" begin
         # find optimal contraction scheme by checking the following options:
@@ -400,15 +411,15 @@ function _contract!(
 
         return if min(memcost1, memcost2) <= min(memcost3, memcost4)
             if memcost1 <= memcost2
-                return _blas_contract!(C, A, pA′, conjA, B, pB′, conjB, pAB, αn, βn, backend, allocator)
+                return _dispatch_blas_contract!(C, A, pA′, conjA, B, pB′, conjB, pAB, α, β, backend, allocator)
             else
-                return _blas_contract!(C, A, pA″, conjA, B, pB″, conjB, pAB, αn, βn, backend, allocator)
+                return _dispatch_blas_contract!(C, A, pA″, conjA, B, pB″, conjB, pAB, α, β, backend, allocator)
             end
         else
             if memcost3 <= memcost4
-                return _blas_contract!(C, B, reverse(pB′), conjB, A, reverse(pA′), conjA, pAB′, αn, βn, backend, allocator)
+                return _dispatch_blas_contract!(C, B, reverse(pB′), conjB, A, reverse(pA′), conjA, pAB′, α, β, backend, allocator)
             else
-                return _blas_contract!(C, B, reverse(pB″), conjB, A, reverse(pA″), conjA, pAB′, αn, βn, backend, allocator)
+                return _dispatch_blas_contract!(C, B, reverse(pB″), conjB, A, reverse(pA″), conjA, pAB′, α, β, backend, allocator)
             end
         end
     end
@@ -476,8 +487,16 @@ function contraction_twistmasks(A, pA, conjA::Bool, B, pB, conjB::Bool, copyA::B
     return twistA ? ((map(Returns(false), pA[1])..., twists...), notwistB) :
         (notwistA, (twists..., map(Returns(false), pB[2])...))
 end
+function contraction_twistmasks(A, pA, B, pB, copyA::Bool, copyB::Bool)
+    return contraction_twistmasks(A, pA, false, B, pB, false, copyA, copyB)
+end
 
-function blas_contract!(
+@inline function _blas_blockstructure(t::TensorMap, p::Index2Tuple, conjt::Bool)
+    p_blk = conjt ? reverse(p) : p
+    return p_blk == (codomainind(t), domainind(t)) ? blockstructure(space(t)) : blockstructure(permute(space(t), p_blk))
+end
+
+@noinline function blas_contract!(
         C::AbstractTensorMap,
         A::AbstractTensorMap, pA::Index2Tuple,
         B::AbstractTensorMap, pB::Index2Tuple,
@@ -547,7 +566,7 @@ function _blas_contract!(
         C::AbstractTensorMap,
         A::AbstractTensorMap, pA::Index2Tuple, conjA::Bool,
         B::AbstractTensorMap, pB::Index2Tuple, conjB::Bool,
-        pAB::Index2Tuple, α, β,
+        pAB::Index2Tuple, αn, βn,
         backend, allocator
     )
     bstyle = BraidingStyle(sectortype(C))
@@ -567,9 +586,6 @@ function _blas_contract!(
     ipAB = TO.oindABinC(pAB, pA, pB)
     copyC = !TO.isblasdestination(C, ipAB)
 
-    αn = _normalize_scalar(TC, α)
-    βn = _normalize_scalar(TC, β)
-
     if C isa _DenseOrAdjTM && A isa TensorMap && B isa TensorMap
         if copyA
             Anew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
@@ -577,12 +593,7 @@ function _blas_contract!(
             dataA, bsA, adjA = Anew.data, blockstructure(space(Anew)), false
         else
             Anew = nothing
-            bsA = if conjA
-                pA_rev = reverse(pA)
-                pA_rev == (codomainind(A), domainind(A)) ? blockstructure(space(A)) : blockstructure(permute(space(A), pA_rev))
-            else
-                pA == (codomainind(A), domainind(A)) ? blockstructure(space(A)) : blockstructure(permute(space(A), pA))
-            end
+            bsA = _blas_blockstructure(A, pA, conjA)
             dataA, adjA = A.data, conjA
         end
 
@@ -592,12 +603,7 @@ function _blas_contract!(
             dataB, bsB, adjB = Bnew.data, blockstructure(space(Bnew)), false
         else
             Bnew = nothing
-            bsB = if conjB
-                pB_rev = reverse(pB)
-                pB_rev == (codomainind(B), domainind(B)) ? blockstructure(space(B)) : blockstructure(permute(space(B), pB_rev))
-            else
-                pB == (codomainind(B), domainind(B)) ? blockstructure(space(B)) : blockstructure(permute(space(B), pB))
-            end
+            bsB = _blas_blockstructure(B, pB, conjB)
             dataB, adjB = B.data, conjB
         end
 
