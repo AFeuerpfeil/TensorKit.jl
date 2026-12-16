@@ -215,7 +215,17 @@ function planarcontract!(
     if BraidingStyle(sectortype(C)) == Bosonic()
         return contract!(C, A, pA, B, pB, pAB, α, β, backend, allocator)
     end
+    return _planarcontract_nonbosonic!(C, A, pA, B, pB, pAB, α, β, backend, allocator)
+end
 
+@noinline function _planarcontract_nonbosonic!(
+        C::AbstractTensorMap,
+        A::AbstractTensorMap, pA::Index2Tuple,
+        B::AbstractTensorMap, pB::Index2Tuple,
+        pAB::Index2Tuple,
+        α::Number, β::Number,
+        backend, allocator
+    )
     @timeit_debug GLOBAL_TIMER "planarcontract!" begin
         (oindA, cindA), (cindB, oindB), pAB′ = planar_contract_indices(A, pA, B, pB, pAB)
         A_in_layout = (oindA, cindA) == (codomainind(A), domainind(A))

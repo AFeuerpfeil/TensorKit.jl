@@ -698,7 +698,10 @@ function add_transform!(
     p2 = (linearize(p), ()) # only the linear permutation matters for the array kernels
     ntasks = get_num_transformer_threads(tdst)
     dst, src = _transform_subblocks(tdst, tsrc, transformer)
-    add_transform_kernel!(dst, src, p2, conjsrc, transformer, α, β, backend, allocator, ntasks)
+    T = scalartype(tdst)
+    α′ = _normalize_scalar(T, α)
+    β′ = _normalize_scalar(T, β)
+    add_transform_kernel!(dst, src, p2, conjsrc, transformer, α′, β′, backend, allocator, ntasks)
     return tdst
 end
 
@@ -722,10 +725,13 @@ function add_transform_kernel!(
         dst::TransformSubblocks, src::TransformSubblocks, p, conjsrc::Bool,
         transformer::TreeTransformer, α, β, backend, allocator, ntasks::Int
     )
+    T = scalartype(storagetype(dst))
+    α′ = _normalize_scalar(T, α)
+    β′ = _normalize_scalar(T, β)
     bufsize = buffersize(transformer)
     if bufsize == 0 # no recoupling needed: every block consists of a single tree
         taskforeach(transformer.data, ntasks) do (U, inds_dst, inds_src)
-            _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, nothing, α, β, backend, allocator)
+            _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, nothing, α′, β′, backend, allocator)
         end
     else
         # One max-sized workspace per task (a single one that is reused by all blocks when
@@ -737,7 +743,7 @@ function add_transform_kernel!(
                 for _ in 1:min(length(transformer.data), ntasks)
         ]
         taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
-            _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+            _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, buffer, α′, β′, backend, allocator)
         end
         foreach(Base.Fix2(TO.tensorfree!, allocator), buffers)
         TO.allocator_reset!(allocator, cp)

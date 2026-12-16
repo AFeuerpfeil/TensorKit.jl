@@ -347,12 +347,97 @@ _blasscalar(α::Number) = α
     _blasscalar(::Zero) = false
 end
 
-# TensorMap multiplication
-function LinearAlgebra.mul!(
-        tC::AbstractTensorMap, tA::AbstractTensorMap, tB::AbstractTensorMap, α = true, β = false
+# Normalize scalar multipliers to target scalartype `TC` when lossless, preserving `One`/`Zero`
+# where specialized fast paths exist (e.g. `add_transform_kernel!`, `TO.tensoradd!`).
+_can_convert_scalar(::Type{TC}, ::Union{One, Zero}) where {TC} = true
+_can_convert_scalar(::Type{TC}, α::Number) where {TC} = promote_type(TC, typeof(α)) === TC
+_can_convert_scalar(::Type, _) = false
+
+_to_scalar(::Type{TC}, ::One) where {TC} = one(TC)
+_to_scalar(::Type{TC}, ::Zero) where {TC} = zero(TC)
+_to_scalar(::Type{TC}, α::Number) where {TC} = convert(TC, α)
+
+_normalize_scalar(::Type{TC}, α::Union{One, Zero}) where {TC} = α
+function _normalize_scalar(::Type{TC}, α::Number) where {TC}
+    return promote_type(TC, typeof(α)) === TC ? convert(TC, α) : α
+end
+
+const _DenseOrAdjTM = Union{TensorMap, AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:TensorMap}}
+
+@inline _unpack_dense(t::TensorMap) = (t.data, blockstructure(space(t)), false)
+@inline function _unpack_dense(t::AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:TensorMap})
+    tp = parent(t)
+    return (tp.data, blockstructure(space(tp)), true)
+end
+
+@noinline function _dense_block_mul!(
+        dataC, bsC,
+        dataA, bsA, adjA::Bool,
+        dataB, bsB, adjB::Bool,
+        α::TC, β::TC
+    ) where {TC}
+    @timeit_debug GLOBAL_TIMER "dense: matmul" begin
+        iterC = pairs(bsC)
+        iterA = pairs(bsA)
+        iterB = pairs(bsB)
+        nextA = iterate(iterA)
+        nextB = iterate(iterB)
+        nextC = iterate(iterC)
+        while !isnothing(nextC)
+            (cC, (szC, rC)), stateC = nextC
+            if !isnothing(nextA) && !isnothing(nextB)
+                (cA, (szA, rA)), stateA = nextA
+                (cB, (szB, rB)), stateB = nextB
+                if cA == cC && cB == cC
+                    C = reshape(view(dataC, rC), szC)
+                    A = reshape(view(dataA, rA), szA)
+                    B = reshape(view(dataB, rB), szB)
+                    if adjA
+                        if adjB
+                            mul!(C, adjoint(A), adjoint(B), α, β)
+                        else
+                            mul!(C, adjoint(A), B, α, β)
+                        end
+                    else
+                        if adjB
+                            mul!(C, A, adjoint(B), α, β)
+                        else
+                            mul!(C, A, B, α, β)
+                        end
+                    end
+                    nextA = iterate(iterA, stateA)
+                    nextB = iterate(iterB, stateB)
+                    nextC = iterate(iterC, stateC)
+                elseif cA < cC
+                    nextA = iterate(iterA, stateA)
+                elseif cB < cC
+                    nextB = iterate(iterB, stateB)
+                else
+                    C = reshape(view(dataC, rC), szC)
+                    if iszero(β)
+                        fill!(C, zero(TC))
+                    elseif β != one(TC)
+                        rmul!(C, β)
+                    end
+                    nextC = iterate(iterC, stateC)
+                end
+            else
+                C = reshape(view(dataC, rC), szC)
+                if iszero(β)
+                    fill!(C, zero(TC))
+                elseif β != one(TC)
+                    rmul!(C, β)
+                end
+                nextC = iterate(iterC, stateC)
+            end
+        end
+    end
+    return nothing
+end
+
+function _generic_block_mul!(
+        tC::AbstractTensorMap, tA::AbstractTensorMap, tB::AbstractTensorMap, α, β
     )
-    compose(space(tA), space(tB)) == space(tC) ||
-        throw(SpaceMismatch(lazy"$(space(tC)) ≠ $(space(tA)) * $(space(tB))"))
     α, β = _blasscalar(α), _blasscalar(β)
 
     @timeit_debug GLOBAL_TIMER "dense: matmul" begin
@@ -391,6 +476,41 @@ function LinearAlgebra.mul!(
         end
     end
     return tC
+end
+
+# TensorMap multiplication
+function LinearAlgebra.mul!(
+        tC::_DenseOrAdjTM, tA::_DenseOrAdjTM, tB::_DenseOrAdjTM, α = true, β = false
+    )
+    compose(space(tA), space(tB)) == space(tC) ||
+        throw(SpaceMismatch(lazy"$(space(tC)) ≠ $(space(tA)) * $(space(tB))"))
+    if tC isa AdjointTensorMap
+        mul!(parent(tC), adjoint(tB), adjoint(tA), conj(α), conj(β))
+        return tC
+    end
+    α′ = _blasscalar(α)
+    β′ = _blasscalar(β)
+    TC = scalartype(tC)
+    if _can_convert_scalar(TC, α′) && _can_convert_scalar(TC, β′)
+        dataA, bsA, adjA = _unpack_dense(tA)
+        dataB, bsB, adjB = _unpack_dense(tB)
+        _dense_block_mul!(
+            tC.data, blockstructure(space(tC)),
+            dataA, bsA, adjA,
+            dataB, bsB, adjB,
+            _to_scalar(TC, α′), _to_scalar(TC, β′)
+        )
+        return tC
+    end
+    return _generic_block_mul!(tC, tA, tB, α, β)
+end
+
+function LinearAlgebra.mul!(
+        tC::AbstractTensorMap, tA::AbstractTensorMap, tB::AbstractTensorMap, α = true, β = false
+    )
+    compose(space(tA), space(tB)) == space(tC) ||
+        throw(SpaceMismatch(lazy"$(space(tC)) ≠ $(space(tA)) * $(space(tB))"))
+    return _generic_block_mul!(tC, tA, tB, α, β)
 end
 
 # TODO: consider spawning threads for different blocks, support backends

@@ -309,28 +309,35 @@ function compose(W::HomSpace{S}, V::HomSpace{S}) where {S}
     return HomSpace(codomain(W), domain(V))
 end
 
+function _select_conj(W::HomSpace{S}, (p₁, p₂)::Index2Tuple{N₁, N₂}, conjW::Bool) where {S, N₁, N₂}
+    if conjW
+        InnerProductStyle(S) === EuclideanInnerProduct() ||
+            throw(ArgumentError("adjoint requires Euclidean inner product"))
+        cod = ProductSpace{S, N₁}(map(n -> dual(W[n]), p₁))
+        dom = ProductSpace{S, N₂}(map(n -> W[n], p₂))
+        return cod ← dom
+    else
+        return select(W, (p₁, p₂))
+    end
+end
+
+function _permute_conj(W::HomSpace{S}, (p₁, p₂)::Index2Tuple{N₁, N₂}, conjW::Bool) where {S, N₁, N₂}
+    if conjW
+        InnerProductStyle(S) === EuclideanInnerProduct() ||
+            throw(ArgumentError("adjoint requires Euclidean inner product"))
+    end
+    p = (p₁..., p₂...)
+    TupleTools.isperm(p) && length(p) == numind(W) ||
+        throw(ArgumentError(lazy"$((p₁, p₂)) is not a valid permutation for $(W)"))
+    return _select_conj(W, (p₁, p₂), conjW)
+end
+
 function TensorOperations.tensorcontract(
         A::HomSpace, pA::Index2Tuple, conjA::Bool,
         B::HomSpace, pB::Index2Tuple, conjB::Bool,
         pAB::Index2Tuple
     )
-    return if conjA && conjB
-        A′ = A'
-        pA′ = adjointtensorindices(A, pA)
-        B′ = B'
-        pB′ = adjointtensorindices(B, pB)
-        TensorOperations.tensorcontract(A′, pA′, false, B′, pB′, false, pAB)
-    elseif conjA
-        A′ = A'
-        pA′ = adjointtensorindices(A, pA)
-        TensorOperations.tensorcontract(A′, pA′, false, B, pB, false, pAB)
-    elseif conjB
-        B′ = B'
-        pB′ = adjointtensorindices(B, pB)
-        TensorOperations.tensorcontract(A, pA, false, B′, pB′, false, pAB)
-    else
-        permute(compose(permute(A, pA), permute(B, pB)), pAB)
-    end
+    return permute(compose(_permute_conj(A, pA, conjA), _permute_conj(B, pB, conjB)), pAB)
 end
 
 """
