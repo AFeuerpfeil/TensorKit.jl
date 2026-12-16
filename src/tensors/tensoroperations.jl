@@ -407,6 +407,9 @@ function _contract_memcost(dimA, dimB, dimC, C, A, pA, conjA::Bool, B, pB, conjB
         dimB * (!_isblascontractable(B, pB, conjB) || scalartype(B) !== scalartype(C)) +
         dimC * !TO.isblasdestination(C, ipAB)
 end
+@inline function _contract_memcost(dimA, dimB, dimC, C, A, pA, B, pB, pAB)
+    return _contract_memcost(dimA, dimB, dimC, C, A, pA, false, B, pB, false, pAB)
+end
 
 @inline function _isblascontractable(A::AbstractTensorMap, pA::Index2Tuple, conjA::Bool)
     return TO.isblascontractable(A, conjA ? reverse(pA) : pA)
