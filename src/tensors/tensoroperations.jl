@@ -94,20 +94,36 @@ function TO.tensoradd_structure(
 end
 
 # tensortrace!
+@inline _unwrap_trace_source(tsrc::AbstractTensorMap, p::Index2Tuple, q::Index2Tuple, conjsrc::Bool) =
+    (tsrc, p, q, conjsrc)
+@inline function _unwrap_trace_source(tsrc::AdjointTensorMap, p::Index2Tuple, q::Index2Tuple, conjsrc::Bool)
+    return (parent(tsrc), adjointtensorindices(tsrc, p), adjointtensorindices(tsrc, q), !conjsrc)
+end
+
+@inline _unwrap_trace_destination(tdst::AbstractTensorMap, p::Index2Tuple, q::Index2Tuple, conjsrc::Bool, α, β) =
+    (tdst, p, q, conjsrc, α, β)
+@inline function _unwrap_trace_destination(tdst::AdjointTensorMap, p::Index2Tuple, q::Index2Tuple, conjsrc::Bool, α, β)
+    return (parent(tdst), (p[2], p[1]), (q[2], q[1]), !conjsrc, conj(α), conj(β))
+end
+
+@inline function _unwrap_trace_adjoints(tdst, tsrc, p::Index2Tuple, q::Index2Tuple, conjsrc::Bool, α, β)
+    tsrc′, p′, q′, conjsrc′ = _unwrap_trace_source(tsrc, p, q, conjsrc)
+    tdst′, p″, q″, conjsrc″, α′, β′ = _unwrap_trace_destination(tdst, p′, q′, conjsrc′, α, β)
+    return (tdst′, tsrc′, p″, q″, conjsrc″, α′, β′)
+end
+
 function TO.tensortrace!(
         C::AbstractTensorMap,
         A::AbstractTensorMap, p::Index2Tuple, q::Index2Tuple,
         conjA::Bool,
         α::Number, β::Number, backend, allocator
     )
-    if conjA
-        A′ = adjoint(A)
-        p′ = adjointtensorindices(A, _canonicalize(p, C))
-        q′ = adjointtensorindices(A, q)
-        trace_permute!(C, A′, p′, q′, α, β, backend)
-    else
-        trace_permute!(C, A, _canonicalize(p, C), q, α, β, backend)
+    p_can = _canonicalize(p, C)
+    if !conjA
+        return trace_permute!(C, A, p_can, q, α, β, backend)
     end
+    C′, A′, p′, q′, conjsrc, α′, β′ = _unwrap_trace_adjoints(C, A, p_can, q, conjA, α, β)
+    _trace_permute_impl!(C′, A′, p′, q′, conjsrc, α′, β′, backend)
     return C
 end
 
@@ -213,10 +229,20 @@ TO.tensorcost(t::AbstractTensorMap, i::Int) = dim(space(t, i))
 Return the updated `tdst`, which is the result of adding `α * tsrc` to `tdst` after permuting
 the indices of `tsrc` according to `(p₁, p₂)` and furthermore tracing the indices in `q₁` and `q₂`.
 """
-function trace_permute!(
+@propagate_inbounds function trace_permute!(
         tdst::AbstractTensorMap,
         tsrc::AbstractTensorMap, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
         α::Number, β::Number, backend = TO.DefaultBackend()
+    )
+    tdst′, tsrc′, p′, q′, conjsrc, α′, β′ = _unwrap_trace_adjoints(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α, β)
+    _trace_permute_impl!(tdst′, tsrc′, p′, q′, conjsrc, α′, β′, backend)
+    return tdst
+end
+
+@propagate_inbounds function _trace_permute_impl!(
+        tdst::AbstractTensorMap,
+        tsrc::AbstractTensorMap, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
+        conjsrc::Bool, α::Number, β::Number, backend
     )
     # some input checks
     S = check_spacetype(tdst, tsrc)
@@ -227,10 +253,8 @@ function trace_permute!(
     (N₃ = length(q₁)) == length(q₂) ||
         throw(IndexError("number of trace indices does not match"))
 
-    N₁, N₂ = length(p₁), length(p₂)
-
     @boundscheck begin
-        space(tdst) == select(space(tsrc), (p₁, p₂)) ||
+        space(tdst) == _select_conj(space(tsrc), (p₁, p₂), conjsrc) ||
             throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
                     tdst = $(codomain(tdst))←$(domain(tdst)), p₁ = $(p₁), p₂ = $(p₂)"))
         all(i -> space(tsrc, q₁[i]) == dual(space(tsrc, q₂[i])), 1:N₃) ||
@@ -238,11 +262,15 @@ function trace_permute!(
                     q₁ = $(q₁), q₂ = $(q₂)"))
     end
 
+    T = scalartype(tdst)
+    α′ = _normalize_scalar(T, α)
+    β′ = _normalize_scalar(T, β)
+
     @timeit_debug GLOBAL_TIMER "trace_permute!" begin
         if all(has_array_view, (tdst, tsrc))
-            TO.tensortrace!(tdst[], tsrc[], (p₁, p₂), (q₁, q₂), false, α, β, backend)
+            TO.tensortrace!(tdst[], tsrc[], (p₁, p₂), (q₁, q₂), conjsrc, α′, β′, backend)
         else
-            _trace_permute!(FusionStyle(I), tdst, tsrc, (p₁, p₂), (q₁, q₂), α, β, backend)
+            _trace_permute!(FusionStyle(I), tdst, tsrc, (p₁, p₂), (q₁, q₂), conjsrc, α′, β′, backend)
         end
     end
 
@@ -251,14 +279,16 @@ end
 
 function _trace_permute!(
         ::UniqueFusion, tdst::AbstractTensorMap, tsrc::AbstractTensorMap,
-        (p₁, p₂), (q₁, q₂), α, β, backend
+        (p₁, p₂), (q₁, q₂), conjsrc::Bool, α, β, backend
     )
     scale!(tdst, β)
     r₁, r₂ = (p₁..., q₁...), (p₂..., q₂...)
     N₁, N₂ = length(p₁), length(p₂)
+    Vsrc = conjsrc ? space(tsrc)' : space(tsrc)
+    r₁′, r₂′ = conjsrc ? adjointtensorindices(tsrc, (r₁, r₂)) : (r₁, r₂)
 
-    @timeit_debug GLOBAL_TIMER "dense: trace" for (f₁, f₂) in fusiontrees(tsrc)
-        (f₁′, f₂′), coeff = permute((f₁, f₂), (r₁, r₂))
+    @timeit_debug GLOBAL_TIMER "dense: trace" for (f₁, f₂) in fusiontrees(Vsrc)
+        (f₁′, f₂′), coeff = permute((f₁, f₂), (r₁′, r₂′))
         f₁′′, g₁ = split(f₁′, N₁)
         f₂′′, g₂ = split(f₂′, N₂)
         g₁ == g₂ || continue
@@ -269,9 +299,9 @@ function _trace_permute!(
             end
         end
         C = tdst[f₁′′, f₂′′]
-        A = tsrc[f₁, f₂]
+        A = conjsrc ? tsrc[f₂, f₁] : tsrc[f₁, f₂]
         α′ = α * coeff
-        TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), false, α′, One(), backend)
+        TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), conjsrc, α′, One(), backend)
     end
 
     return tdst
@@ -279,14 +309,16 @@ end
 
 function _trace_permute!(
         ::FusionStyle, tdst::AbstractTensorMap, tsrc::AbstractTensorMap,
-        (p₁, p₂), (q₁, q₂), α, β, backend
+        (p₁, p₂), (q₁, q₂), conjsrc::Bool, α, β, backend
     )
     scale!(tdst, β)
     r₁, r₂ = (p₁..., q₁...), (p₂..., q₂...)
     N₁, N₂ = length(p₁), length(p₂)
+    Vsrc = conjsrc ? space(tsrc)' : space(tsrc)
+    r₁′, r₂′ = conjsrc ? adjointtensorindices(tsrc, (r₁, r₂)) : (r₁, r₂)
 
-    for src in fusionblocks(tsrc)
-        dst, U = permute(src, (r₁, r₂))
+    for src in fusionblocks(Vsrc)
+        dst, U = permute(src, (r₁′, r₂′))
         @timeit_debug GLOBAL_TIMER "dense: trace" for (i, (f₁, f₂)) in enumerate(fusiontrees(src))
             for (j, (f₁′, f₂′)) in enumerate(fusiontrees(dst))
                 coeff = U[j, i]
@@ -301,9 +333,9 @@ function _trace_permute!(
                     end
                 end
                 C = tdst[f₁′′, f₂′′]
-                A = tsrc[f₁, f₂]
+                A = conjsrc ? tsrc[f₂, f₁] : tsrc[f₁, f₂]
                 α′ = α * coeff
-                TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), false, α′, One(), backend)
+                TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), conjsrc, α′, One(), backend)
             end
         end
     end
@@ -348,6 +380,9 @@ function _contract!(
     )
     length(pA[2]) == length(pB[1]) ||
         throw(IndexError("number of contracted indices does not match"))
+    TC = scalartype(C)
+    αn = _normalize_scalar(TC, α)
+    βn = _normalize_scalar(TC, β)
 
     @timeit_debug GLOBAL_TIMER "contract!" begin
         # find optimal contraction scheme by checking the following options:
@@ -368,15 +403,15 @@ function _contract!(
 
         return if min(memcost1, memcost2) <= min(memcost3, memcost4)
             if memcost1 <= memcost2
-                return _blas_contract!(C, A, pA′, conjA, B, pB′, conjB, pAB, α, β, backend, allocator)
+                return _blas_contract!(C, A, pA′, conjA, B, pB′, conjB, pAB, αn, βn, backend, allocator)
             else
-                return _blas_contract!(C, A, pA″, conjA, B, pB″, conjB, pAB, α, β, backend, allocator)
+                return _blas_contract!(C, A, pA″, conjA, B, pB″, conjB, pAB, αn, βn, backend, allocator)
             end
         else
             if memcost3 <= memcost4
-                return _blas_contract!(C, B, reverse(pB′), conjB, A, reverse(pA′), conjA, pAB′, α, β, backend, allocator)
+                return _blas_contract!(C, B, reverse(pB′), conjB, A, reverse(pA′), conjA, pAB′, αn, βn, backend, allocator)
             else
-                return _blas_contract!(C, B, reverse(pB″), conjB, A, reverse(pA″), conjA, pAB′, α, β, backend, allocator)
+                return _blas_contract!(C, B, reverse(pB″), conjB, A, reverse(pA″), conjA, pAB′, αn, βn, backend, allocator)
             end
         end
     end
@@ -454,7 +489,60 @@ function blas_contract!(
     )
     A′, pA′, conjA′ = _unwrap_conj(A, pA, false)
     B′, pB′, conjB′ = _unwrap_conj(B, pB, false)
-    return _blas_contract!(C, A′, pA′, conjA′, B′, pB′, conjB′, pAB, α, β, backend, allocator)
+    TC = scalartype(C)
+    return _blas_contract!(
+        C, A′, pA′, conjA′, B′, pB′, conjB′, pAB,
+        _normalize_scalar(TC, α), _normalize_scalar(TC, β), backend, allocator
+    )
+end
+
+@noinline function _wide_scalar_blas_mul!(
+        C, A, pA, conjA::Bool, Anew, B, pB, conjB::Bool, Bnew, ipAB, αn, βn
+    )
+    Amat = isnothing(Anew) ? (conjA ? permute(adjoint(A), adjointtensorindices(A, pA)) : permute(A, pA)) : Anew
+    Bmat = isnothing(Bnew) ? (conjB ? permute(adjoint(B), adjointtensorindices(B, pB)) : permute(B, pB)) : Bnew
+    Cmat = permute(C, ipAB)
+    return mul!(Cmat, Amat, Bmat, αn, βn)
+end
+
+@noinline function _generic_blas_contract!(
+        C::AbstractTensorMap,
+        A::AbstractTensorMap, pA::Index2Tuple, conjA::Bool,
+        B::AbstractTensorMap, pB::Index2Tuple, conjB::Bool,
+        pAB::Index2Tuple, αn, βn,
+        backend, allocator,
+        TC, copyA::Bool, twistmaskA, copyB::Bool, twistmaskB, copyC::Bool, ipAB, cp
+    )
+    # Bring A in the correct form for BLAS contraction
+    if copyA
+        Anew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
+        permute_twist!(Anew, A, pA, conjA, twistmaskA, backend, allocator)
+    else
+        Anew = conjA ? permute(adjoint(A), adjointtensorindices(A, pA)) : permute(A, pA)
+    end
+
+    # Bring B in the correct form for BLAS contraction
+    if copyB
+        Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
+        permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
+    else
+        Bnew = conjB ? permute(adjoint(B), adjointtensorindices(B, pB)) : permute(B, pB)
+    end
+
+    if copyC
+        Cnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
+        mul!(Cnew, Anew, Bnew, One(), Zero())
+        TO.tensoradd!(C, Cnew, pAB, false, αn, βn, backend, allocator)
+        TO.tensorfree!(Cnew, allocator)
+    else
+        Cnew = permute(C, ipAB)
+        mul!(Cnew, Anew, Bnew, αn, βn)
+    end
+
+    copyA && TO.tensorfree!(Anew, allocator)
+    copyB && TO.tensorfree!(Bnew, allocator)
+    TO.allocator_reset!(allocator, cp)
+    return C
 end
 
 function _blas_contract!(
@@ -546,10 +634,7 @@ function _blas_contract!(
                 )
             end
         else
-            Amat = isnothing(Anew) ? (conjA ? permute(adjoint(A), adjointtensorindices(A, pA)) : permute(A, pA)) : Anew
-            Bmat = isnothing(Bnew) ? (conjB ? permute(adjoint(B), adjointtensorindices(B, pB)) : permute(B, pB)) : Bnew
-            Cmat = permute(C, ipAB)
-            mul!(Cmat, Amat, Bmat, αn, βn)
+            _wide_scalar_blas_mul!(C, A, pA, conjA, Anew, B, pB, conjB, Bnew, ipAB, αn, βn)
         end
 
         !isnothing(Anew) && TO.tensorfree!(Anew, allocator)
@@ -558,37 +643,10 @@ function _blas_contract!(
         return C
     end
 
-    # Bring A in the correct form for BLAS contraction
-    if copyA
-        Anew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
-        permute_twist!(Anew, A, pA, conjA, twistmaskA, backend, allocator)
-    else
-        Anew = conjA ? permute(adjoint(A), adjointtensorindices(A, pA)) : permute(A, pA)
-    end
-
-    # Bring B in the correct form for BLAS contraction
-    if copyB
-        Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
-        permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
-    else
-        Bnew = conjB ? permute(adjoint(B), adjointtensorindices(B, pB)) : permute(B, pB)
-    end
-
-    if copyC
-        Cnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
-        mul!(Cnew, Anew, Bnew, One(), Zero())
-        TO.tensoradd!(C, Cnew, pAB, false, αn, βn, backend, allocator)
-        TO.tensorfree!(Cnew, allocator)
-    else
-        Cnew = permute(C, ipAB)
-        mul!(Cnew, Anew, Bnew, αn, βn)
-    end
-
-    copyA && TO.tensorfree!(Anew, allocator)
-    copyB && TO.tensorfree!(Bnew, allocator)
-    TO.allocator_reset!(allocator, cp)
-
-    return C
+    return _generic_blas_contract!(
+        C, A, pA, conjA, B, pB, conjB, pAB, αn, βn,
+        backend, allocator, TC, copyA, twistmaskA, copyB, twistmaskB, copyC, ipAB, cp
+    )
 end
 
 # Scalar implementation

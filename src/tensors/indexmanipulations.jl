@@ -661,10 +661,13 @@ _notwist(t) = ntuple(Returns(false), numind(t))
     )
     Vdst, Vsrc = space(tdst), space(tsrc)
     @boundscheck spacecheck_transform(permute, Vdst, Vsrc, p, conjsrc)
-    all(has_array_view, (tdst, tsrc)) && return _dense_transform!(tdst, tsrc, p, conjsrc, α, β, backend, allocator)
-    !any(twistmask) && _is_trivial_transform(tsrc, p, conjsrc) && return add!(tdst, tsrc, α, β)
+    T = scalartype(tdst)
+    α′ = _normalize_scalar(T, α)
+    β′ = _normalize_scalar(T, β)
+    all(has_array_view, (tdst, tsrc)) && return _dense_transform!(tdst, tsrc, p, conjsrc, α′, β′, backend, allocator)
+    !any(twistmask) && _is_trivial_transform(tsrc, p, conjsrc) && return add!(tdst, tsrc, α′, β′)
     transformer = treebraider(storagetype(tdst), Vdst, Vsrc, p, conjsrc, levels, twistmask)
-    return add_transform!(tdst, tsrc, p, conjsrc, transformer, α, β, backend, allocator)
+    return add_transform!(tdst, tsrc, p, conjsrc, transformer, α′, β′, backend, allocator)
 end
 
 # counterpart of `_braid!` for `transpose!`; the cyclicity of `p` is checked by the caller
@@ -673,10 +676,13 @@ end
     )
     Vdst, Vsrc = space(tdst), space(tsrc)
     @boundscheck spacecheck_transform(permute, Vdst, Vsrc, p, conjsrc)
-    all(has_array_view, (tdst, tsrc)) && return _dense_transform!(tdst, tsrc, p, conjsrc, α, β, backend, allocator)
-    _is_trivial_transform(tsrc, p, conjsrc) && return add!(tdst, tsrc, α, β)
+    T = scalartype(tdst)
+    α′ = _normalize_scalar(T, α)
+    β′ = _normalize_scalar(T, β)
+    all(has_array_view, (tdst, tsrc)) && return _dense_transform!(tdst, tsrc, p, conjsrc, α′, β′, backend, allocator)
+    _is_trivial_transform(tsrc, p, conjsrc) && return add!(tdst, tsrc, α′, β′)
     transformer = treetransposer(storagetype(tdst), Vdst, Vsrc, p, conjsrc)
-    return add_transform!(tdst, tsrc, p, conjsrc, transformer, α, β, backend, allocator)
+    return add_transform!(tdst, tsrc, p, conjsrc, transformer, α′, β′, backend, allocator)
 end
 
 # counterpart of `_braid!` for `twist!`, where `p` only relabels the legs of a conjugated source
@@ -701,7 +707,10 @@ function add_transform!(
     T = scalartype(tdst)
     α′ = _normalize_scalar(T, α)
     β′ = _normalize_scalar(T, β)
-    add_transform_kernel!(dst, src, p2, conjsrc, transformer, α′, β′, backend, allocator, ntasks)
+    # UniqueTreeTransformer on CPU never allocates in TO.tensoradd!; canonicalize allocator to avoid duplicate specs
+    alloc = (transformer isa UniqueTreeTransformer && storagetype(tdst) <: CPUStorage) ?
+        TO.DefaultAllocator() : allocator
+    add_transform_kernel!(dst, src, p2, conjsrc, transformer, α′, β′, backend, alloc, ntasks)
     return tdst
 end
 
@@ -721,7 +730,7 @@ get_num_transformer_threads(t::AbstractTensorMap) =
 # The kernel operates on the subblocks addressed by position, so that for `TensorMap`s this only
 # depends on `numind`, `eltype` and the transformer data, not on the sectortype.
 const TransformSubblocks = Union{StridedSubblocks, SubblockIterator}
-function add_transform_kernel!(
+@noinline function add_transform_kernel!(
         dst::TransformSubblocks, src::TransformSubblocks, p, conjsrc::Bool,
         transformer::TreeTransformer, α, β, backend, allocator, ntasks::Int
     )
