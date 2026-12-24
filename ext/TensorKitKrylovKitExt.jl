@@ -1,0 +1,136 @@
+module TensorKitKrylovKitExt
+
+using TensorKit
+using TensorKit: TensorMap, IndexSpace, HomSpace, InnerProductStyle, EuclideanInnerProduct,
+    FusionStyle, UniqueFusion, sectortype, space, blockstructure, dim
+using KrylovKit: KrylovKit
+
+# ==============================================================================
+# Thread-safe bounded host cache for non-Abelian inner-product weights
+# ==============================================================================
+
+const _WEIGHTS_CACHE_LOCK = ReentrantLock()
+const _WEIGHTS_CACHE_MAX = 256
+const _WEIGHTS_CACHE = Dict{Tuple{Any, DataType}, Any}()
+
+function _build_host_innerweights(W::HomSpace, ::Type{RT}, n::Int) where {RT <: Real}
+    w = zeros(RT, n)
+    for (c, (_, r)) in pairs(blockstructure(W))
+        w[r] .= convert(RT, dim(c))
+    end
+    return w
+end
+
+function _cached_host_innerweights(W::HomSpace, ::Type{RT}, n::Int)::Vector{RT} where {RT <: Real}
+    key = (W, RT)
+    lock(_WEIGHTS_CACHE_LOCK) do
+        cached = get(_WEIGHTS_CACHE, key, nothing)
+        if cached !== nothing && length(cached::Vector{RT}) == n
+            return cached::Vector{RT}
+        end
+        w = _build_host_innerweights(W, RT, n)
+        if length(_WEIGHTS_CACHE) >= _WEIGHTS_CACHE_MAX
+            empty!(_WEIGHTS_CACHE)
+        end
+        _WEIGHTS_CACHE[key] = w
+        return w
+    end
+end
+
+# ==============================================================================
+# KrylovKit StridedBasis opt-in traits for Euclidean TensorMap
+# ==============================================================================
+#
+# Ownership / lifetime invariant (R-MEM10):
+#   NEVER call `CUDA.unsafe_free!` (or any manual storage deallocator) on a
+#   `TensorMap` wrapping a `StridedBasis` column! On GPU, `wrapflat` wraps an
+#   offset `CuVector` view derived from the parent `StridedBasis` matrix; freeing
+#   it would free the shared backing buffer for the entire Krylov basis.
+#
+# Only `TensorMap` with `InnerProductStyle(t) === EuclideanInnerProduct()` opts
+# in. `BlockTensorMap`, `SparseBlockTensorMap`, `AdjointTensorMap`,
+# `DiagonalTensorMap`, `BraidingTensor`, and `NoInnerProduct` spaces inherit
+# `flatstorage(::Any) = nothing` and fall back to `OrthonormalBasis`.
+
+function KrylovKit.flatstorage(t::TensorMap)
+    InnerProductStyle(t) === EuclideanInnerProduct() || return nothing
+    return t.data
+end
+
+function KrylovKit.flatcompatible(p::TensorMap, x::TensorMap)
+    InnerProductStyle(p) === EuclideanInnerProduct() || return false
+    return typeof(p) === typeof(x) && space(p) == space(x) && length(p.data) == length(x.data)
+end
+KrylovKit.flatcompatible(::TensorMap, ::Any) = false
+KrylovKit.flatcompatible(::Any, ::TensorMap) = false
+
+function KrylovKit.wrapflat(
+        proto::TensorMap{T, S, N₁, N₂}, col::AbstractVector
+    ) where {T, S <: IndexSpace, N₁, N₂}
+    InnerProductStyle(proto) === EuclideanInnerProduct() ||
+        throw(ArgumentError(
+            "wrapflat(::TensorMap, col) requires EuclideanInnerProduct(), got $(InnerProductStyle(proto))"
+        ))
+    eltype(col) === T ||
+        throw(ArgumentError(
+            "column eltype $(eltype(col)) does not match TensorMap scalartype $T"
+        ))
+    length(col) == length(proto.data) ||
+        throw(DimensionMismatch(
+            "column length $(length(col)) != TensorMap data length $(length(proto.data))"
+        ))
+    if col isa SubArray
+        throw(ArgumentError(
+            "wrapflat(::TensorMap, col) rejects SubArray views: " *
+            "TensorKit.StridedSubblocks discards SubArray offsets and would silently alias column 1."
+        ))
+    elseif col isa Vector{T}
+        @static if VERSION >= v"1.11"
+            off = Base.memoryrefoffset(col.ref)
+            off == 1 || throw(ArgumentError(
+                "wrapflat(::TensorMap, col::Vector) requires a zero-offset Vector " *
+                "(Base.memoryrefoffset(col.ref) == 1, got $off): " *
+                "TensorKit.StridedSubblocks discards array offsets and would silently alias column 1."
+            ))
+        end
+        return TensorMap{T, S, N₁, N₂, Vector{T}}(col, space(proto))
+    elseif col isa DenseVector{T}
+        # Device / custom DenseVector passthrough (e.g. offset CuVector from view(CuMatrix, :, j)).
+        # Invariant (R-MEM10): callers must never call CUDA.unsafe_free! on wrapped column TensorMaps.
+        return TensorMap{T, S, N₁, N₂, typeof(col)}(col, space(proto))
+    else
+        throw(ArgumentError(
+            "wrapflat(::TensorMap, col) requires a DenseVector{$T}, got $(typeof(col))"
+        ))
+    end
+end
+
+function KrylovKit.innerweights(t::TensorMap{T}) where {T}
+    InnerProductStyle(t) === EuclideanInnerProduct() || return nothing
+    if FusionStyle(sectortype(t)) isa UniqueFusion
+        return nothing
+    end
+    RT = real(T)
+    w_host = _cached_host_innerweights(space(t), RT, length(t.data))
+    if t.data isa Vector{T}
+        return w_host
+    end
+    w_dev = similar(t.data, RT, length(t.data))
+    copyto!(w_dev, w_host)
+    return w_dev
+end
+
+function KrylovKit.flatalloc(proto::TensorMap{T}, maxdim::Int) where {T}
+    InnerProductStyle(proto) === EuclideanInnerProduct() ||
+        throw(ArgumentError(
+            "flatalloc(::TensorMap, maxdim) requires EuclideanInnerProduct(), got $(InnerProductStyle(proto))"
+        ))
+    M = similar(proto.data, T, length(proto.data), maxdim)
+    if !(FusionStyle(sectortype(proto)) isa UniqueFusion)
+        # Zero-initialize padding/gaps so 0.0 * NaN cannot poison weighted projections (R-MEM5).
+        fill!(M, zero(T))
+    end
+    return M
+end
+
+end # module TensorKitKrylovKitExt
