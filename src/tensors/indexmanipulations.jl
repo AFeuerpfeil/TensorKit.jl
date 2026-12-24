@@ -746,16 +746,34 @@ const TransformSubblocks = Union{StridedSubblocks, SubblockIterator}
         # One max-sized workspace per task (a single one that is reused by all blocks when
         # serial), allocated on the calling thread before any task spawns, so that also
         # allocators that are not thread-safe can be used.
+        nbuf = min(length(transformer.data), ntasks)
+        nbuf == 0 && return nothing
         cp = TO.allocator_checkpoint!(allocator)
-        @timeit_debug GLOBAL_TIMER "alloc: buffers" buffers = [
-            TO.tensoralloc(storagetype(dst), bufsize, Val(true), allocator)
-                for _ in 1:min(length(transformer.data), ntasks)
-        ]
-        taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
-            _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+        try
+            firstbuf = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
+                storagetype(dst), bufsize, Val(true), allocator
+            )
+            buffers = Vector{typeof(firstbuf)}(undef, nbuf)
+            @inbounds buffers[1] = firstbuf
+            nalloc = 1
+            try
+                for i in 2:nbuf
+                    @inbounds buffers[i] = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
+                        storagetype(dst), bufsize, Val(true), allocator
+                    )
+                    nalloc = i
+                end
+                taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
+                    _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+                end
+            finally
+                for i in nalloc:-1:1
+                    TO.tensorfree!(@inbounds(buffers[i]), allocator)
+                end
+            end
+        finally
+            TO.allocator_reset!(allocator, cp)
         end
-        foreach(Base.Fix2(TO.tensorfree!, allocator), buffers)
-        TO.allocator_reset!(allocator, cp)
     end
     return nothing
 end

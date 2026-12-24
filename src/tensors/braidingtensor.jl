@@ -234,29 +234,33 @@ function planarcontract!(
     # pick up spurious R-symbol factors.
     B_in_layout = (cindB == codB && oindB == domB)
     cp = TO.allocator_checkpoint!(allocator)
-    if B_in_layout
-        B′ = B
-    else
-        B′ = TO.tensoralloc_add(
-            scalartype(B), B, (cindB, oindB), false, Val(true), allocator
+    Balloc = nothing
+    try
+        if B_in_layout
+            B′ = B
+        else
+            B′ = TO.tensoralloc_add(
+                scalartype(B), B, (cindB, oindB), false, Val(true), allocator
+            )
+            Balloc = B′
+            transpose!(B′, B, (cindB, oindB), One(), Zero(), backend, allocator)
+        end
+
+        levelsA = A.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
+        N = numind(B)
+        levels = (
+            levelsA[cindA[1]], levelsA[cindA[2]],
+            ntuple(Returns(3), N - 2)...,
         )
-        transpose!(B′, B, (cindB, oindB), One(), Zero(), backend, allocator)
+
+        braid!(
+            C, B′, ((2, 1), ntuple(i -> i + 2, N - 2)),
+            levels, α, β, backend, allocator
+        )
+    finally
+        !isnothing(Balloc) && TO.tensorfree!(Balloc, allocator)
+        TO.allocator_reset!(allocator, cp)
     end
-
-    levelsA = A.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
-    N = numind(B)
-    levels = (
-        levelsA[cindA[1]], levelsA[cindA[2]],
-        ntuple(Returns(3), N - 2)...,
-    )
-
-    braid!(
-        C, B′, ((2, 1), ntuple(i -> i + 2, N - 2)),
-        levels, α, β, backend, allocator
-    )
-
-    B_in_layout || TO.tensorfree!(B′, allocator)
-    TO.allocator_reset!(allocator, cp)
     return C
 end
 function planarcontract!(
@@ -295,30 +299,34 @@ function planarcontract!(
 
     A_in_layout = (oindA == codA && cindA == domA)
     cp = TO.allocator_checkpoint!(allocator)
-    if A_in_layout
-        A′ = A
-    else
-        A′ = TO.tensoralloc_add(
-            scalartype(A), A, (oindA, cindA), false, Val(true), allocator
+    Aalloc = nothing
+    try
+        if A_in_layout
+            A′ = A
+        else
+            A′ = TO.tensoralloc_add(
+                scalartype(A), A, (oindA, cindA), false, Val(true), allocator
+            )
+            Aalloc = A′
+            transpose!(A′, A, (oindA, cindA), One(), Zero(), backend, allocator)
+        end
+
+        levelsB = B.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
+        N = numind(A)
+        M = N - 2
+        levels = (
+            ntuple(Returns(3), M)...,
+            levelsB[cindB[1]], levelsB[cindB[2]],
         )
-        transpose!(A′, A, (oindA, cindA), One(), Zero(), backend, allocator)
+
+        braid!(
+            C, A′, (ntuple(identity, M), (N, N - 1)),
+            levels, α, β, backend, allocator
+        )
+    finally
+        !isnothing(Aalloc) && TO.tensorfree!(Aalloc, allocator)
+        TO.allocator_reset!(allocator, cp)
     end
-
-    levelsB = B.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
-    N = numind(A)
-    M = N - 2
-    levels = (
-        ntuple(Returns(3), M)...,
-        levelsB[cindB[1]], levelsB[cindB[2]],
-    )
-
-    braid!(
-        C, A′, (ntuple(identity, M), (N, N - 1)),
-        levels, α, β, backend, allocator
-    )
-
-    A_in_layout || TO.tensorfree!(A′, allocator)
-    TO.allocator_reset!(allocator, cp)
     return C
 end
 
