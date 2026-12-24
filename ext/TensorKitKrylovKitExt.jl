@@ -11,6 +11,8 @@ using KrylovKit: KrylovKit
 
 const _WEIGHTS_CACHE_LOCK = ReentrantLock()
 const _WEIGHTS_CACHE_MAX = 256
+const _WEIGHTS_CACHE_MAX_BYTES = 256 * 1024 * 1024 # 256 MiB
+const _WEIGHTS_CACHE_BYTES = Ref{Int}(0)
 const _WEIGHTS_CACHE = Dict{Tuple{Any, DataType}, Any}()
 
 function _build_host_innerweights(W::HomSpace, ::Type{RT}, n::Int) where {RT <: Real}
@@ -29,10 +31,16 @@ function _cached_host_innerweights(W::HomSpace, ::Type{RT}, n::Int)::Vector{RT} 
             return cached::Vector{RT}
         end
         w = _build_host_innerweights(W, RT, n)
-        if length(_WEIGHTS_CACHE) >= _WEIGHTS_CACHE_MAX
+        wbytes = sizeof(w)
+        if length(_WEIGHTS_CACHE) >= _WEIGHTS_CACHE_MAX ||
+                _WEIGHTS_CACHE_BYTES[] + wbytes > _WEIGHTS_CACHE_MAX_BYTES
             empty!(_WEIGHTS_CACHE)
+            _WEIGHTS_CACHE_BYTES[] = 0
         end
-        _WEIGHTS_CACHE[key] = w
+        if wbytes <= _WEIGHTS_CACHE_MAX_BYTES
+            _WEIGHTS_CACHE[key] = w
+            _WEIGHTS_CACHE_BYTES[] += wbytes
+        end
         return w
     end
 end
@@ -40,6 +48,10 @@ end
 # ==============================================================================
 # KrylovKit StridedBasis opt-in traits for Euclidean TensorMap
 # ==============================================================================
+#
+# Guarded on `isdefined(KrylovKit, :flatstorage) && isdefined(KrylovKit, :StridedBasisSpec)`
+# so loading this extension against registry KrylovKit 0.10.x (prior to v0.10.6
+# pluggable-basis traits) is a clean no-op.
 #
 # Ownership / lifetime invariant (R-MEM10):
 #   NEVER call `CUDA.unsafe_free!` (or any manual storage deallocator) on a
@@ -51,6 +63,8 @@ end
 # in. `BlockTensorMap`, `SparseBlockTensorMap`, `AdjointTensorMap`,
 # `DiagonalTensorMap`, `BraidingTensor`, and `NoInnerProduct` spaces inherit
 # `flatstorage(::Any) = nothing` and fall back to `OrthonormalBasis`.
+
+@static if isdefined(KrylovKit, :flatstorage) && isdefined(KrylovKit, :StridedBasisSpec)
 
 function KrylovKit.flatstorage(t::TensorMap)
     InnerProductStyle(t) === EuclideanInnerProduct() || return nothing
@@ -92,6 +106,9 @@ function KrylovKit.wrapflat(
                 "(Base.memoryrefoffset(col.ref) == 1, got $off): " *
                 "TensorKit.StridedSubblocks discards array offsets and would silently alias column 1."
             ))
+        else
+            # On Julia 1.10, Vector has no Memory/memoryrefoffset; StridedBasis wraps
+            # columns via `unsafe_wrap(Array, ptr, (n,); own = false)` which is zero-offset.
         end
         return TensorMap{T, S, N₁, N₂, Vector{T}}(col, space(proto))
     elseif col isa DenseVector{T}
@@ -113,7 +130,8 @@ function KrylovKit.innerweights(t::TensorMap{T}) where {T}
     RT = real(T)
     w_host = _cached_host_innerweights(space(t), RT, length(t.data))
     if t.data isa Vector{T}
-        return w_host
+        # Return an independent copy so callers cannot mutate the shared host cache.
+        return copy(w_host)
     end
     w_dev = similar(t.data, RT, length(t.data))
     copyto!(w_dev, w_host)
@@ -132,5 +150,7 @@ function KrylovKit.flatalloc(proto::TensorMap{T}, maxdim::Int) where {T}
     end
     return M
 end
+
+end # @static if isdefined(KrylovKit, :flatstorage) && isdefined(KrylovKit, :StridedBasisSpec)
 
 end # module TensorKitKrylovKitExt

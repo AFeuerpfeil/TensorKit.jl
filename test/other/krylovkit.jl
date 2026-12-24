@@ -27,6 +27,7 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
     V_u1_z2 = Vect[Irrep[U₁] ⊠ Irrep[ℤ₂]](
         (0, 0) => 2, (0, 1) => 2, (1, 0) => 1, (-1, 1) => 1
     )
+    V_fib = Vect[FibonacciAnyon](:I => 2, :τ => 2)
 
     test_cases = [
         ("Trivial ComplexSpace", V_triv ⊗ V_triv ← V_triv ⊗ V_triv, true, (Float64, ComplexF64)),
@@ -35,6 +36,7 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
         ("Z2Irrep", V_z2 ⊗ V_z2 ← V_z2 ⊗ V_z2, true, (Float64, ComplexF64)),
         ("FermionParity", V_fparity ⊗ V_fparity ← V_fparity ⊗ V_fparity, true, (Float64, ComplexF64)),
         ("SU2Irrep", V_su2 ⊗ V_su2 ← V_su2 ⊗ V_su2, false, (Float64, ComplexF64, Float32, ComplexF32)),
+        ("FibonacciAnyon", V_fib ⊗ V_fib ← V_fib ⊗ V_fib, false, (Float64, ComplexF64)),
         ("U1 ⊠ SU2", V_u1_su2 ⊗ V_u1_su2 ← V_u1_su2 ⊗ V_u1_su2, false, (Float64, ComplexF64)),
         ("FermionParity ⊠ SU2", V_fp_su2 ⊗ V_fp_su2 ← V_fp_su2 ⊗ V_fp_su2, false, (Float64, ComplexF64)),
         ("U1 ⊠ Z2", V_u1_z2 ⊗ V_u1_z2 ← V_u1_z2 ⊗ V_u1_z2, true, (Float64, ComplexF64)),
@@ -58,8 +60,12 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
                 else
                     @test w isa Vector{real(T)}
                     @test length(w) == length(fx)
-                    # Verify cache hit returns identical vector
-                    @test KrylovKit.innerweights(y) === w
+                    # Verify cache returns an independent copy (NB1)
+                    w2 = KrylovKit.innerweights(y)
+                    @test w2 == w
+                    @test w2 !== w
+                    w2[1] = zero(real(T))
+                    @test KrylovKit.innerweights(y) == w
                     @test inner(x, y) ≈ dot(fx, w .* fy) rtol = (real(T) === Float32 ? 1.0f-5 : 1.0e-12)
                 end
 
@@ -161,10 +167,31 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
         end
     end
 
+    @testset "Threaded innerweights cache consistency" begin
+        W_su2 = V_su2 ⊗ V_su2 ← V_su2 ⊗ V_su2
+        W_fib = V_fib ⊗ V_fib ← V_fib ⊗ V_fib
+        t_su2 = randn(rng, ComplexF64, W_su2)
+        t_fib = randn(rng, Float64, W_fib)
+        ref_su2 = KrylovKit.innerweights(t_su2)
+        ref_fib = KrylovKit.innerweights(t_fib)
+        ntasks = 16
+        results_su2 = Vector{Vector{Float64}}(undef, ntasks)
+        results_fib = Vector{Vector{Float64}}(undef, ntasks)
+        Threads.@threads for i in 1:ntasks
+            results_su2[i] = KrylovKit.innerweights(t_su2)
+            results_fib[i] = KrylovKit.innerweights(t_fib)
+        end
+        for i in 1:ntasks
+            @test results_su2[i] == ref_su2
+            @test results_fib[i] == ref_fib
+        end
+    end
+
     @testset "KrylovKit solvers with StridedBasisSpec vs default" begin
         for (name, V) in [
             ("U1Irrep", U1Space(-1 => 1, 0 => 2, 1 => 1)),
             ("SU2Irrep", SU2Space(0 => 2, 1 // 2 => 2)),
+            ("FibonacciAnyon", Vect[FibonacciAnyon](:I => 2, :τ => 2)),
         ]
             @testset "$name ($T)" for T in (Float64, ComplexF64)
                 W = V ⊗ V ← V ⊗ V
