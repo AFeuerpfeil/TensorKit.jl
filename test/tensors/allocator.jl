@@ -1,6 +1,6 @@
 using Test, TestExtras
 using TensorKit
-using TensorKit: AdjointTensorMap, _transform_subblocks, treetracer, treepermuter,
+using TensorKit: AdjointTensorMap, _transform_subblocks, treetracer, treetransposer,
     add_transform_kernel!, trace_transform_kernel!, planarcontract!, planartrace!
 using TensorOperations: TensorOperations as TO, @tensor
 
@@ -119,17 +119,18 @@ end
 @timedtestset "TrackingAllocator: contraction alloc/free balance & exception safety" begin
     using .TestSetup: VRepU₁, VRepSU₂, VfRepSU₂
     for V in (VRepU₁, VRepSU₂, VfRepSU₂)
-        V1, V2, V3, V4 = V
-        A = randn(Float64, V1 ⊗ V2 ⊗ V3)
-        B = randn(Float64, V3' ⊗ V2' ⊗ V4)
-        C = zeros(Float64, V4 ← V1)
-        @tensor Cref[d; a] := A[a b c] * B[c b d]
+        V1, V2, V3, V4, V5 = V
+        # Contraction forcing copyA, copyB, and copyC all true in `_blas_contract!`
+        A = randn(Float64, V1 ⊗ V3 ⊗ V2)
+        B = randn(Float64, V4 ⊗ V3' ⊗ V5)
+        @tensor Cref[a e; b d] := A[a c b] * B[d c e]
+        C = similar(Cref)
+        pA, pB, pAB = ((1, 3), (2,)), ((2,), (1, 3)), ((1, 4), (2, 3))
 
-        # `_blas_contract!` with copyA, copyB, copyC all true
         check_balanced_and_exception_safe(; min_allocs = 3) do alloc
             fill!(C, 0.0)
             TO.tensorcontract!(
-                C, A, ((1,), (2, 3)), false, B, ((2, 1), (3,)), false, ((2,), (1,)),
+                C, A, pA, false, B, pB, false, pAB,
                 1.0, 0.0, TO.DefaultBackend(), alloc
             )
             @test C ≈ Cref
@@ -139,7 +140,7 @@ end
         buf = TO.BufferAllocator()
         alloc = TrackingAllocator(buf)
         @test_throws ArgumentError TensorKit.blas_contract!(
-            C, A, ((1,), (2, 3)), B, ((2, 1), (3,)), ((2,), (1,)),
+            C, A, pA, B, pB, pAB,
             1.0, 0.0, TO.NoBackend(), alloc
         )
         @test alloc.allocs >= 1
@@ -149,14 +150,14 @@ end
 
     # `_generic_blas_contract!` path (non-`TensorMap` operand `BraidingTensor`)
     V1, V2 = VRepU₁[1], VRepU₁[2]
-    τ = BraidingTensor(V1, V2) # V2 ⊗ V1 ← V1 ⊗ V2
+    bt = BraidingTensor(V1, V2) # V2 ⊗ V1 ← V1 ⊗ V2
     B = randn(Float64, V1 ⊗ V2 ← V1)
-    @tensor Cref[e; a b] := τ[a b; c d] * B[c d; e]
+    @tensor Cref[e; a b] := bt[a b; c d] * B[c d; e]
     C = similar(Cref)
     check_balanced_and_exception_safe(; min_allocs = 1) do alloc
         fill!(C, 0.0)
         TO.tensorcontract!(
-            C, τ, ((1, 2), (3, 4)), false, B, ((1, 2), (3,)), false, ((3,), (1, 2)),
+            C, bt, ((1, 2), (3, 4)), false, B, ((1, 2), (3,)), false, ((3,), (1, 2)),
             1.0, 0.0, TO.DefaultBackend(), alloc
         )
         @test C ≈ Cref
@@ -170,8 +171,8 @@ end
     # `_planarcontract_nonbosonic!` with A′ and B′ copies and non-direct output AB
     A = randn(ComplexF64, V1 ⊗ V2 ⊗ V3)
     B = randn(ComplexF64, V3' ⊗ V2' ⊗ V4)
-    C = zeros(ComplexF64, V4 ← V1)
     @planar Cref[d; a] := A[a b c] * B[c b d]
+    C = similar(Cref)
     check_balanced_and_exception_safe(; min_allocs = 3) do alloc
         fill!(C, 0.0)
         planarcontract!(
@@ -182,27 +183,27 @@ end
     end
 
     # `planarcontract!` with `BraidingTensor` on the left (B out of layout)
-    τ = BraidingTensor(V1, V2) # V2 ⊗ V1 ← V1 ⊗ V2
-    Bl = randn(ComplexF64, V2 ← V2' ⊗ V1')
-    @planar Clref[a b; e] := τ[a b; c d] * Bl[e; d c]
+    bt = BraidingTensor(V1, V2) # V2 ⊗ V1 ← V1 ⊗ V2
+    Bl = randn(ComplexF64, V2 ⊗ V1 ⊗ V2)
+    @planar Clref[a b; e] := bt[a b; c d] * Bl[e c d]
     Cl = similar(Clref)
     check_balanced_and_exception_safe(; min_allocs = 1) do alloc
         fill!(Cl, 0.0)
         planarcontract!(
-            Cl, τ, ((1, 2), (3, 4)), Bl, ((3, 2), (1,)), ((1, 2), (3,)),
+            Cl, bt, ((1, 2), (3, 4)), Bl, ((2, 3), (1,)), ((1, 2), (3,)),
             1.0, 0.0, TO.DefaultBackend(), alloc
         )
         @test Cl ≈ Clref
     end
 
     # `planarcontract!` with `BraidingTensor` on the right (A out of layout)
-    Ar = randn(ComplexF64, V2' ⊗ V1' ← V2)
-    @planar Crref[e; c d] := Ar[a b; e] * τ[a b; c d]
+    Ar = randn(ComplexF64, V1 ⊗ V1 ⊗ V1' ← V2)
+    @planar Crref[e f; c d] := Ar[e f b; a] * bt[a b; c d]
     Cr = similar(Crref)
     check_balanced_and_exception_safe(; min_allocs = 1) do alloc
         fill!(Cr, 0.0)
         planarcontract!(
-            Cr, Ar, ((3,), (1, 2)), τ, ((1, 2), (3, 4)), ((1,), (2, 3)),
+            Cr, Ar, ((1, 2), (4, 3)), bt, ((1, 2), (3, 4)), ((1, 2), (3, 4)),
             1.0, 0.0, TO.DefaultBackend(), alloc
         )
         @test Cr ≈ Crref
@@ -210,23 +211,25 @@ end
 
     # `add_transform_kernel!` with partial buffer allocation failure (ntasks = 2)
     tsrc = randn(ComplexF64, V1 ⊗ V2 ⊗ V3 ← V4 ⊗ V5)
-    p = ((1, 3), (5, 2, 4))
-    tdst = zeros(ComplexF64, permute(space(tsrc), p))
-    xf_add = treepermuter(storagetype(tdst), space(tdst), space(tsrc), p)
-    @assert TensorKit.buffersize(xf_add) > 0 && length(xf_add.data) >= 2
+    p = ((1,), (4, 5, 3, 2))
+    tdst = zeros(ComplexF64, transpose(space(tsrc), p))
+    xf_add = treetransposer(storagetype(tdst), space(tdst), space(tsrc), p, false)
+    @test TensorKit.buffersize(xf_add) > 0 && length(xf_add.data) >= 2
     dst_s, src_s = _transform_subblocks(tdst, tsrc, xf_add)
+    p2 = (TO.linearize(p), ())
     check_balanced_and_exception_safe(; min_allocs = 2) do alloc
         add_transform_kernel!(
-            dst_s, src_s, p, false, xf_add, 1.0, 0.0, TO.DefaultBackend(), alloc, 2
+            dst_s, src_s, p2, false, xf_add, 1.0, 0.0, TO.DefaultBackend(), alloc, 2
         )
     end
 
-    # `trace_transform_kernel!` with partial buffer allocation failure (ntasks = 2)
+    # `trace_transform_kernel!` with partial buffer allocation failure (ntasks = 2);
+    # use a (2, 2) destination so Fibonacci recoupling has `size(U, 1) > 1` (`buffersize > 0`).
     ttr = randn(ComplexF64, V1 ⊗ V2 ⊗ V3 ← V1 ⊗ V2 ⊗ V3)
-    ptr, qtr = ((2,), (5,)), ((1, 3), (4, 6))
-    tdst_tr = zeros(ComplexF64, V2 ← V2)
+    ptr, qtr = ((2, 3), (5, 6)), ((1,), (4,))
+    tdst_tr = zeros(ComplexF64, V2 ⊗ V3 ← V2 ⊗ V3)
     xf_tr = treetracer(storagetype(tdst_tr), space(tdst_tr), space(ttr), ptr, qtr)
-    @assert TensorKit.buffersize(xf_tr) > 0 && length(xf_tr.data) >= 2
+    @test TensorKit.buffersize(xf_tr) > 0 && length(xf_tr.data) >= 2
     dst_tr, src_tr = _transform_subblocks(tdst_tr, ttr, xf_tr)
     check_balanced_and_exception_safe(; min_allocs = 2) do alloc
         trace_transform_kernel!(

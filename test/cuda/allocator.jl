@@ -73,18 +73,19 @@ end
 @timedtestset "CUDA allocator balance, exception safety, and AdjointTensorMap" begin
     using .TestSetup: VRepU₁, VfRepSU₂, Vfib
 
-    # Contraction (`_blas_contract!`) with CUDABufferAllocator
+    # Contraction (`_blas_contract!`) with CUDABufferAllocator (copyA, copyB, copyC all true)
     for V in (VRepU₁, VfRepSU₂)
-        V1, V2, V3, V4 = V
-        A = cuRAND.randn(Float64, V1 ⊗ V2 ⊗ V3)
-        B = cuRAND.randn(Float64, V3' ⊗ V2' ⊗ V4)
-        C = CUDA.zeros(Float64, V4 ← V1)
-        @tensor Cref[d; a] := A[a b c] * B[c b d]
+        V1, V2, V3, V4, V5 = V
+        A = cuRAND.randn(Float64, V1 ⊗ V3 ⊗ V2)
+        B = cuRAND.randn(Float64, V4 ⊗ V3' ⊗ V5)
+        @tensor Cref[a e; b d] := A[a c b] * B[d c e]
+        C = similar(Cref)
+        pA, pB, pAB = ((1, 3), (2,)), ((2,), (1, 3)), ((1, 4), (2, 3))
 
         buf = TO.CUDABufferAllocator()
         alloc = CUDATrackingAllocator(buf)
         TO.tensorcontract!(
-            C, A, ((1,), (2, 3)), false, B, ((2, 1), (3,)), false, ((2,), (1,)),
+            C, A, pA, false, B, pB, false, pAB,
             1.0, 0.0, TO.DefaultBackend(), alloc
         )
         @test C ≈ Cref
@@ -96,7 +97,7 @@ end
         for k in 1:total
             reset_counts!(alloc; fail_on = k)
             @test_throws CUDAInjectedAllocError TO.tensorcontract!(
-                C, A, ((1,), (2, 3)), false, B, ((2, 1), (3,)), false, ((2,), (1,)),
+                C, A, pA, false, B, pB, false, pAB,
                 1.0, 0.0, TO.DefaultBackend(), alloc
             )
             @test alloc.allocs == k - 1
