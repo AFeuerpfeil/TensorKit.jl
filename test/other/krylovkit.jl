@@ -16,15 +16,15 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
     V_cart = CartesianSpace(3)
     V_u1 = U1Space(-1 => 2, 0 => 3, 1 => 2)
     V_z2 = Z2Space(0 => 2, 1 => 3)
-    V_fparity = GradedSpace[FermionParity](0 => 2, 1 => 2)
+    V_fparity = Vect[FermionParity](0 => 2, 1 => 2)
     V_su2 = SU2Space(0 => 2, 1 // 2 => 2, 1 => 1)
-    V_u1_su2 = GradedSpace[Irrep[U₁] ⊠ Irrep[SU₂]](
+    V_u1_su2 = Vect[Irrep[U₁] ⊠ Irrep[SU₂]](
         (0, 0) => 2, (0, 1 // 2) => 2, (1, 1 // 2) => 1, (-1, 1 // 2) => 1
     )
-    V_fp_su2 = GradedSpace[FermionParity ⊠ Irrep[SU₂]](
+    V_fp_su2 = Vect[FermionParity ⊠ Irrep[SU₂]](
         (0, 0) => 2, (1, 1 // 2) => 2, (0, 1) => 1
     )
-    V_u1_z2 = GradedSpace[Irrep[U₁] ⊠ Irrep[ℤ₂]](
+    V_u1_z2 = Vect[Irrep[U₁] ⊠ Irrep[ℤ₂]](
         (0, 0) => 2, (0, 1) => 2, (1, 0) => 1, (-1, 1) => 1
     )
 
@@ -169,53 +169,61 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
             @testset "$name ($T)" for T in (Float64, ComplexF64)
                 W = V ⊗ V ← V ⊗ V
                 H0 = randn(rng, T, W)
-                H_herm = (H0 + H0') / 2
+                H_left = (H0 + H0') / 2
+                H1 = randn(rng, T, W)
+                H_right = (H1 + H1') / 2
+                herm_op = v -> H_left * v + v * H_right
                 H_nonherm = randn(rng, T, W)
+                H_nh_right = randn(rng, T, W)
+                nh_op = v -> H_nonherm * v + v * H_nh_right
                 x0 = randn(rng, T, W)
                 rhs = randn(rng, T, W)
 
-                # Hermitian eigsolve (MGS2 + CGS2)
-                for orth in (ModifiedGramSchmidt2(), ClassicalGramSchmidt2())
+                # Hermitian eigsolve (CGS2 + MGS2)
+                for orth in (ClassicalGramSchmidt2(), ModifiedGramSchmidt2())
                     vals_def, vecs_def, info_def = eigsolve(
-                        v -> H_herm * v, x0, 2, :SR;
-                        ishermitian = true, orth = orth, tol = 1.0e-11, krylovdim = 20
+                        herm_op, x0, 2, :SR;
+                        ishermitian = true, orth = orth, tol = 1.0e-11, krylovdim = 25
                     )
                     vals_str, vecs_str, info_str = eigsolve(
-                        v -> H_herm * v, x0, 2, :SR;
-                        ishermitian = true, orth = orth, tol = 1.0e-11, krylovdim = 20,
+                        herm_op, x0, 2, :SR;
+                        ishermitian = true, orth = orth, tol = 1.0e-11, krylovdim = 25,
                         basis = StridedBasisSpec()
                     )
                     @test info_def.converged >= 2
                     @test info_str.converged >= 2
                     @test vals_str[1:2] ≈ vals_def[1:2] rtol = 1.0e-9
                     for i in 1:2
-                        @test abs(inner(vecs_str[i], vecs_def[i])) ≈ 1.0 rtol = 1.0e-8
+                        @test norm(herm_op(vecs_str[i]) - vals_str[i] * vecs_str[i]) < 1.0e-8
+                        @test abs(inner(vecs_str[i], vecs_def[i])) ≈ 1.0 rtol = 1.0e-7
                     end
                 end
 
                 # Non-Hermitian eigsolve (Arnoldi)
                 vals_nh_def, _, info_nh_def = eigsolve(
-                    v -> H_nonherm * v, x0, 2, :LM;
-                    ishermitian = false, tol = 1.0e-11, krylovdim = 25
+                    nh_op, x0, 2, :LM;
+                    ishermitian = false, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 25
                 )
                 vals_nh_str, _, info_nh_str = eigsolve(
-                    v -> H_nonherm * v, x0, 2, :LM;
-                    ishermitian = false, tol = 1.0e-11, krylovdim = 25,
-                    basis = StridedBasisSpec()
+                    nh_op, x0, 2, :LM;
+                    ishermitian = false, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 25, basis = StridedBasisSpec()
                 )
                 @test info_nh_def.converged >= 2
                 @test info_nh_str.converged >= 2
                 @test sort(abs.(vals_nh_str[1:2])) ≈ sort(abs.(vals_nh_def[1:2])) rtol = 1.0e-9
 
                 # linsolve (GMRES with shift to ensure invertibility)
-                shift = opnorm(H_nonherm) + 2.0
+                shift = norm(H_nonherm) + 2.0
                 linop = v -> shift * v + H_nonherm * v
                 sol_def, linfo_def = linsolve(
-                    linop, rhs; ishermitian = false, tol = 1.0e-11, krylovdim = 25
+                    linop, rhs; ishermitian = false, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 25
                 )
                 sol_str, linfo_str = linsolve(
-                    linop, rhs; ishermitian = false, tol = 1.0e-11, krylovdim = 25,
-                    basis = StridedBasisSpec()
+                    linop, rhs; ishermitian = false, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 25, basis = StridedBasisSpec()
                 )
                 @test linfo_def.converged == 1
                 @test linfo_str.converged == 1
@@ -224,13 +232,14 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
                 # exponentiate
                 dt = T <: Complex ? -0.2im : -0.2
                 exp_def, einfo_def = exponentiate(
-                    v -> H_herm * v, dt, x0;
-                    ishermitian = true, tol = 1.0e-11, krylovdim = 20
+                    herm_op, dt, x0;
+                    ishermitian = true, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 20
                 )
                 exp_str, einfo_str = exponentiate(
-                    v -> H_herm * v, dt, x0;
-                    ishermitian = true, tol = 1.0e-11, krylovdim = 20,
-                    basis = StridedBasisSpec()
+                    herm_op, dt, x0;
+                    ishermitian = true, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 20, basis = StridedBasisSpec()
                 )
                 @test einfo_def.converged == 1
                 @test einfo_str.converged == 1
@@ -240,11 +249,12 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
                 A_rect = randn(rng, T, W)
                 f_svd = (v -> A_rect * v, u -> A_rect' * u)
                 S_def, _, _, sinfo_def = svdsolve(
-                    f_svd, x0, 2, :LR; tol = 1.0e-11, krylovdim = 25
+                    f_svd, x0, 2, :LR; orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 25
                 )
                 S_str, _, _, sinfo_str = svdsolve(
-                    f_svd, x0, 2, :LR; tol = 1.0e-11, krylovdim = 25,
-                    basis = StridedBasisSpec()
+                    f_svd, x0, 2, :LR; orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-11, krylovdim = 25, basis = StridedBasisSpec()
                 )
                 @test sinfo_def.converged >= 2
                 @test sinfo_str.converged >= 2

@@ -106,38 +106,44 @@ const CUDAExt = Base.get_extension(TensorKit, :TensorKitCUDAExt)
             @testset "$name ($T)" for T in (Float64, ComplexF64)
                 W = V ⊗ V ← V ⊗ V
                 H0 = randn(rng, T, W)
-                H_herm = to_gpu((H0 + H0') / 2)
-                H_nh = to_gpu(randn(rng, T, W))
+                H_left = to_gpu((H0 + H0') / 2)
+                H1 = randn(rng, T, W)
+                H_right = to_gpu((H1 + H1') / 2)
+                herm_op = v -> H_left * v + v * H_right
+                H_nh_cpu = randn(rng, T, W)
+                H_nh = to_gpu(H_nh_cpu)
                 x0 = to_gpu(randn(rng, T, W))
                 rhs = to_gpu(randn(rng, T, W))
 
-                for orth in (ModifiedGramSchmidt2(), ClassicalGramSchmidt2())
+                for orth in (ClassicalGramSchmidt2(), ModifiedGramSchmidt2())
                     vals_def, vecs_def, info_def = eigsolve(
-                        v -> H_herm * v, x0, 2, :SR;
-                        ishermitian = true, orth = orth, tol = 1.0e-10, krylovdim = 20
+                        herm_op, x0, 2, :SR;
+                        ishermitian = true, orth = orth, tol = 1.0e-10, krylovdim = 25
                     )
                     vals_str, vecs_str, info_str = eigsolve(
-                        v -> H_herm * v, x0, 2, :SR;
-                        ishermitian = true, orth = orth, tol = 1.0e-10, krylovdim = 20,
+                        herm_op, x0, 2, :SR;
+                        ishermitian = true, orth = orth, tol = 1.0e-10, krylovdim = 25,
                         basis = StridedBasisSpec()
                     )
                     @test info_def.converged >= 2
                     @test info_str.converged >= 2
                     @test vals_str[1:2] ≈ vals_def[1:2] rtol = 1.0e-8
                     for i in 1:2
-                        @test abs(inner(vecs_str[i], vecs_def[i])) ≈ 1.0 rtol = 1.0e-7
+                        @test norm(herm_op(vecs_str[i]) - vals_str[i] * vecs_str[i]) < 1.0e-7
+                        @test abs(inner(vecs_str[i], vecs_def[i])) ≈ 1.0 rtol = 1.0e-6
                     end
                 end
 
                 # GMRES linsolve on GPU
-                shift = opnorm(adapt(Array, H_nh)) + 2.0
+                shift = norm(H_nh_cpu) + 2.0
                 linop = v -> shift * v + H_nh * v
                 sol_def, linfo_def = linsolve(
-                    linop, rhs; ishermitian = false, tol = 1.0e-10, krylovdim = 25
+                    linop, rhs; ishermitian = false, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-10, krylovdim = 25
                 )
                 sol_str, linfo_str = linsolve(
-                    linop, rhs; ishermitian = false, tol = 1.0e-10, krylovdim = 25,
-                    basis = StridedBasisSpec()
+                    linop, rhs; ishermitian = false, orth = ClassicalGramSchmidt2(),
+                    tol = 1.0e-10, krylovdim = 25, basis = StridedBasisSpec()
                 )
                 @test linfo_def.converged == 1
                 @test linfo_str.converged == 1
