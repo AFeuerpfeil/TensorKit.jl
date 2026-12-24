@@ -60,7 +60,12 @@ struct _DenseGemmKey
 end
 
 @inline function _bs_identity(bs)
-    if bs isa Dictionary
+    if bs isa Dictionary{Trivial}
+        # `blocksectors(W)` for `Trivial` returns a `OneOrNoneIterator`, so `blockstructure(W)`
+        # allocates a fresh `Indices{Trivial}` wrapper every call; key by its single `isbits` entry.
+        vals = getfield(bs, :values)
+        return (Trivial, length(vals) == 1 ? @inbounds(vals[1]) : nothing), nothing
+    elseif bs isa Dictionary
         return getfield(bs, :indices), getfield(bs, :values)
     end
     return bs, nothing
@@ -96,7 +101,7 @@ end
 
 mutable struct _GemmPlan
     ctx::CUDA.CuContext
-    supported::Bool
+    supported::Bool  # shared with `MPSKitCUDAExt` (e.g. `mul_front!` unsupported-shape sentinel)
     small_descs::Union{Nothing, CuVector{GemmBlockDesc}}
     small_tiles::Union{Nothing, CuVector{_GemmTileDesc}}
     zero_descs::Union{Nothing, CuVector{GemmBlockDesc}}
@@ -108,6 +113,7 @@ mutable struct _GemmPlan
     pinned_for_graph::Bool
     pinned_streams::Union{Nothing, Vector{Tuple{UInt64, WeakRef}}}
     last_used::UInt64
+    in_flight::Int
 end
 
 mutable struct _GemmPtrScratch
@@ -118,6 +124,7 @@ mutable struct _GemmPtrScratch
     pinned_for_graph::Bool
     pinned_stream::Union{Nothing, WeakRef}
     last_used::UInt64
+    in_flight::Int
 end
 
 mutable struct _GemmScalarEntry
@@ -139,11 +146,15 @@ const _TK_GEMM_SCALAR_REFS = Dict{Tuple{UInt, DataType, Any}, _GemmScalarEntry}(
 const _TK_GEMM_SCALAR_CAP = 256
 const _TK_GEMM_SCALAR_SEEDED = Set{Tuple{UInt, DataType}}()
 const _GRAPH_PINNED_REFS = Dict{UInt, Tuple{CUDA.CuContext, Vector{Tuple{UInt64, Union{Nothing, WeakRef}, Any}}}}()
+# Evicted/replaced entries that were still `in_flight` or whose context could not be synced
+# (e.g. during capture); drained on the next safe `_reclaim_gemm_cache!`.
+const _DEFERRED_GEMM_VICTIMS = Any[]
 const _TK_ALLOC_STREAM_LOCK = ReentrantLock()
 const _TK_ALLOC_STREAMS = Dict{UInt, Tuple{CUDA.CuContext, CUDA.CuStream}}()
 const _TK_STREAM_ID_LOCK = ReentrantLock()
 const _TK_STREAM_IDS = Dict{UInt, Tuple{WeakRef, UInt64}}()
 
+# Context/stream/scalar helpers below are also shared with `MPSKitCUDAExt`.
 @inline function _cuda_ctx()
     return isdefined(CUDA, :context) ? CUDA.context() : CUDA.current_context()
 end
@@ -214,6 +225,10 @@ end
     return true
 end
 
+# Capture-stream lifetime contract: pinned entries track capture streams via `WeakRef` so
+# GC'd dead streams do not leak cache entries forever. Callers MUST keep the capture
+# `CuStream` strongly referenced for the lifetime of any instantiated `CuGraphExec` (or
+# explicitly unpin via `TensorKit._unpin_gpu_gemm_stream!(stream)` once the graph is freed).
 @inline function _is_entry_pinned(e::_GemmPtrScratch)::Bool
     e.pinned_for_graph || return false
     _is_stream_live(e.pinned_stream) && return true
@@ -232,6 +247,38 @@ function _is_entry_pinned(e::Union{_GemmPlan, _GemmScalarEntry})::Bool
     return false
 end
 
+@inline _is_entry_busy(e::Union{_GemmPlan, _GemmPtrScratch})::Bool = e.in_flight > 0
+@inline _is_entry_busy(::Any)::Bool = false
+
+function _acquire_gemm_plan!(p::_GemmPlan)::Nothing
+    lock(_TK_GEMM_LOCK) do
+        p.in_flight += 1
+    end
+    return nothing
+end
+
+function _release_gemm_plan!(p::_GemmPlan)::Nothing
+    lock(_TK_GEMM_LOCK) do
+        p.in_flight > 0 && (p.in_flight -= 1)
+    end
+    return nothing
+end
+
+function _acquire_ptr_scratch!(ps::_GemmPtrScratch)::Nothing
+    lock(_TK_GEMM_LOCK) do
+        ps.in_flight += 1
+    end
+    return nothing
+end
+
+function _release_ptr_scratch!(ps::_GemmPtrScratch)::Nothing
+    lock(_TK_GEMM_LOCK) do
+        ps.in_flight > 0 && (ps.in_flight -= 1)
+    end
+    return nothing
+end
+
+# Requires the caller to hold `_TK_GEMM_LOCK`. See `_is_entry_pinned` for the stream-lifetime contract.
 function _pin_shared_entry_locked!(e::Union{_GemmPlan, _GemmScalarEntry}, st::CUDA.CuStream, sid::UInt64)::Nothing
     e.pinned_for_graph = true
     ws = e.pinned_streams
@@ -365,11 +412,20 @@ function _gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _G
     return res
 end
 
-function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
+function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = false)::_GemmPtrScratch
     st = CUDA.stream()
     sid = _gemm_stream_id(st)
-    key = (_gemm_ctx_id(ctx), sid)
     capturing = _is_gemm_capturing()
+    # Reject `sid == 0` during capture before querying the cache so an unwarmed capturing
+    # stream can never alias `(cid, UInt64(0))`.
+    if capturing && sid == UInt64(0)
+        throw(
+            ErrorException(
+                "TensorKit: GEMM pointer scratch miss during CUDA stream capture (needed $nl, warm up outside capture first)"
+            )
+        )
+    end
+    key = (_gemm_ctx_id(ctx), sid)
     hit = lock(_TK_GEMM_LOCK) do
         ps = get(_TK_GEMM_PTR_SCRATCH, key, nothing)
         if ps !== nothing && CUDA.CUDACore.isvalid(ps.ctx) && length(ps.ptrA) >= nl
@@ -381,6 +437,7 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
                 ps.pinned_for_graph = false
                 ps.pinned_stream = nothing
             end
+            lease && (ps.in_flight += 1)
             return ps
         end
         return nothing
@@ -396,7 +453,7 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
     pA, pB, pC = _alloc_on_helper_stream(
         () -> (CuVector{UInt64}(undef, cap), CuVector{UInt64}(undef, cap), CuVector{UInt64}(undef, cap)), ctx,
     )
-    fresh = _GemmPtrScratch(ctx, pA, pB, pC, false, nothing, UInt64(0))
+    fresh = _GemmPtrScratch(ctx, pA, pB, pC, false, nothing, UInt64(0), 0)
     res, replaced, evicted, discard, dead_gr = lock(_TK_GEMM_LOCK) do
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_TK_GEMM_PTR_SCRATCH, key, nothing)
@@ -404,12 +461,15 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
         if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
             if length(existing.ptrA) >= nl
                 existing.last_used = _next_gemm_tick_locked!()
+                lease && (existing.in_flight += 1)
                 return (existing, nothing, nothing, fresh, dgr)
             end
             if _is_entry_pinned(existing)
                 _pin_graph_ref_locked!(
                     existing.ctx, sid, existing.pinned_stream, (existing.ptrA, existing.ptrB, existing.ptrC),
                 )
+            elseif _is_entry_busy(existing)
+                push!(_DEFERRED_GEMM_VICTIMS, existing)
             else
                 rep = existing
             end
@@ -417,6 +477,7 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
         ev = haskey(_TK_GEMM_PTR_SCRATCH, key) ? nothing :
             _evict_unpinned_to_cap_locked!(_TK_GEMM_PTR_SCRATCH, _TK_GEMM_PTR_CAP - 1, _GemmPtrScratch)
         fresh.last_used = _next_gemm_tick_locked!()
+        lease && (fresh.in_flight += 1)
         _TK_GEMM_PTR_SCRATCH[key] = fresh
         return (fresh, rep, ev, nothing, dgr)
     end
@@ -435,29 +496,33 @@ function _lookup_gemm_plan(
         key,
         st::CUDA.CuStream = CUDA.stream(),
         capturing::Bool = _is_gemm_capturing(),
-        sid::UInt64 = _gemm_stream_id(st),
+        sid::UInt64 = _gemm_stream_id(st);
+        lease::Bool = false,
     )::Union{Nothing, _GemmPlan}
     return lock(_TK_GEMM_LOCK) do
         p = get(_TK_GEMM_CACHE, key, nothing)
         if p !== nothing && CUDA.CUDACore.isvalid(p.ctx)
             p.last_used = _next_gemm_tick_locked!()
             capturing && _pin_shared_entry_locked!(p, st, sid)
+            lease && (p.in_flight += 1)
             return p
         end
         return nothing
     end
 end
 
-function _cache_gemm_plan!(key, plan::_GemmPlan)::_GemmPlan
+function _cache_gemm_plan!(key, plan::_GemmPlan; lease::Bool = false)::_GemmPlan
     res, evicted, discard, dead_gr = lock(_TK_GEMM_LOCK) do
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_TK_GEMM_CACHE, key, nothing)
         if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
             existing.last_used = _next_gemm_tick_locked!()
+            lease && (existing.in_flight += 1)
             return (existing, nothing, plan, dgr)
         end
         ev = _evict_unpinned_to_cap_locked!(_TK_GEMM_CACHE, _TK_GEMM_CACHE_CAP - 1, _GemmPlan)
         plan.last_used = _next_gemm_tick_locked!()
+        lease && (plan.in_flight += 1)
         _TK_GEMM_CACHE[key] = plan
         return (plan, ev, nothing, dgr)
     end
@@ -529,6 +594,40 @@ function _free_graph_ref!(obj)::Nothing
     return nothing
 end
 
+@inline _victim_ctx(v::Union{_GemmPlan, _GemmPtrScratch, _GemmScalarEntry}) = v.ctx
+@inline _victim_ctx(v::Tuple{CUDA.CuContext, Any}) = v[1]
+
+function _defer_valid_victims!(;
+        plans = nothing,
+        ptrs = nothing,
+        scalars = nothing,
+        graph_refs = nothing,
+    )::Nothing
+    lock(_TK_GEMM_LOCK) do
+        if plans !== nothing
+            for p in plans
+                CUDA.CUDACore.isvalid(p.ctx) && push!(_DEFERRED_GEMM_VICTIMS, p)
+            end
+        end
+        if ptrs !== nothing
+            for ps in ptrs
+                CUDA.CUDACore.isvalid(ps.ctx) && push!(_DEFERRED_GEMM_VICTIMS, ps)
+            end
+        end
+        if scalars !== nothing
+            for sc in scalars
+                CUDA.CUDACore.isvalid(sc.ctx) && push!(_DEFERRED_GEMM_VICTIMS, sc)
+            end
+        end
+        if graph_refs !== nothing
+            for gr in graph_refs
+                CUDA.CUDACore.isvalid(gr[1]) && push!(_DEFERRED_GEMM_VICTIMS, gr)
+            end
+        end
+    end
+    return nothing
+end
+
 function _sync_and_free_gemm_victims!(;
         plans::Union{Nothing, Vector{_GemmPlan}} = nothing,
         ptrs::Union{Nothing, Vector{_GemmPtrScratch}} = nothing,
@@ -540,7 +639,11 @@ function _sync_and_free_gemm_victims!(;
     has_sc = scalars !== nothing && !isempty(scalars)
     has_gr = graph_refs !== nothing && !isempty(graph_refs)
     (has_p || has_s || has_sc || has_gr) || return nothing
-    (CUDA.functional() && !_is_gemm_capturing()) || return nothing
+    CUDA.functional() || return nothing
+    if _is_gemm_capturing()
+        _defer_valid_victims!(; plans, ptrs, scalars, graph_refs)
+        return nothing
+    end
     ctxs = CUDA.CuContext[]
     has_p && _collect_valid_ctxs!(ctxs, plans)
     has_s && _collect_valid_ctxs!(ctxs, ptrs)
@@ -559,20 +662,60 @@ function _sync_and_free_gemm_victims!(;
             _sync_context!(ctx) && push!(synced, ctx)
         end
     end
-    isempty(synced) && return nothing
-    if has_p
-        for p in plans
-            any(c -> c == p.ctx, synced) && _free_gemm_plan!(p)
+    free_p = has_p ? _GemmPlan[] : nothing
+    free_s = has_s ? _GemmPtrScratch[] : nothing
+    free_gr = has_gr ? Tuple{CUDA.CuContext, Any}[] : nothing
+    lock(_TK_GEMM_LOCK) do
+        if has_p
+            for p in plans
+                CUDA.CUDACore.isvalid(p.ctx) || continue
+                if any(c -> c == p.ctx, synced) && !_is_entry_busy(p)
+                    push!(free_p, p)
+                else
+                    push!(_DEFERRED_GEMM_VICTIMS, p)
+                end
+            end
+        end
+        if has_s
+            for ps in ptrs
+                CUDA.CUDACore.isvalid(ps.ctx) || continue
+                if any(c -> c == ps.ctx, synced) && !_is_entry_busy(ps)
+                    push!(free_s, ps)
+                else
+                    push!(_DEFERRED_GEMM_VICTIMS, ps)
+                end
+            end
+        end
+        if has_sc
+            for sc in scalars
+                CUDA.CUDACore.isvalid(sc.ctx) || continue
+                any(c -> c == sc.ctx, synced) || push!(_DEFERRED_GEMM_VICTIMS, sc)
+            end
+        end
+        if has_gr
+            for gr in graph_refs
+                CUDA.CUDACore.isvalid(gr[1]) || continue
+                if any(c -> c == gr[1], synced)
+                    push!(free_gr, gr)
+                else
+                    push!(_DEFERRED_GEMM_VICTIMS, gr)
+                end
+            end
         end
     end
-    if has_s
-        for ps in ptrs
-            any(c -> c == ps.ctx, synced) && _free_ptr_scratch!(ps)
+    if free_p !== nothing
+        for p in free_p
+            _free_gemm_plan!(p)
         end
     end
-    if has_gr
-        for (ctx, obj) in graph_refs
-            any(c -> c == ctx, synced) && _with_valid_ctx(() -> _free_graph_ref!(obj), ctx)
+    if free_s !== nothing
+        for ps in free_s
+            _free_ptr_scratch!(ps)
+        end
+    end
+    if free_gr !== nothing
+        for (ctx, obj) in free_gr
+            _with_valid_ctx(() -> _free_graph_ref!(obj), ctx)
         end
     end
     return nothing
@@ -612,6 +755,7 @@ function _prune_dead_gemm_caches_locked!()::Union{Nothing, Vector{Tuple{CUDA.CuC
             end
         end
     end
+    filter!(v -> CUDA.CUDACore.isvalid(_victim_ctx(v)), _DEFERRED_GEMM_VICTIMS)
     return dead_graph_refs
 end
 
@@ -619,7 +763,7 @@ function _find_unpinned_key(dict::Dict; skip_common::Bool = false)
     oldest_k = nothing
     oldest_t = typemax(UInt64)
     for (k, v) in dict
-        if !_is_entry_pinned(v) && (!skip_common || !_is_common_gemm_scalar(k[3])) &&
+        if !_is_entry_pinned(v) && !_is_entry_busy(v) && (!skip_common || !_is_common_gemm_scalar(k[3])) &&
                 (oldest_k === nothing || v.last_used < oldest_t)
             oldest_t = v.last_used
             oldest_k = k
@@ -707,7 +851,8 @@ function _reclaim_gemm_cache!(include_pinned::Bool)::Nothing
     CUDA.functional() && _is_gemm_capturing() && return nothing
     if CUDA.functional() && lock(
             () -> !isempty(_TK_GEMM_CACHE) || !isempty(_TK_GEMM_PTR_SCRATCH) ||
-                !isempty(_TK_GEMM_SCALAR_REFS) || !isempty(_GRAPH_PINNED_REFS),
+                !isempty(_TK_GEMM_SCALAR_REFS) || !isempty(_GRAPH_PINNED_REFS) ||
+                !isempty(_DEFERRED_GEMM_VICTIMS),
             _TK_GEMM_LOCK,
         )
         _rebind_existing_cublas_stream!()
@@ -722,14 +867,38 @@ function _reclaim_gemm_cache!(include_pinned::Bool)::Nothing
         s_out = _GemmPtrScratch[]
         sc_out = _GemmScalarEntry[]
         gr_out = dead_gr === nothing ? Tuple{CUDA.CuContext, Any}[] : dead_gr
+        if !isempty(_DEFERRED_GEMM_VICTIMS)
+            keep_def = Any[]
+            for v in _DEFERRED_GEMM_VICTIMS
+                if _is_entry_busy(v)
+                    push!(keep_def, v)
+                elseif v isa _GemmPlan
+                    push!(p_out, v)
+                elseif v isa _GemmPtrScratch
+                    push!(s_out, v)
+                elseif v isa _GemmScalarEntry
+                    push!(sc_out, v)
+                elseif v isa Tuple{CUDA.CuContext, Any}
+                    push!(gr_out, v)
+                end
+            end
+            empty!(_DEFERRED_GEMM_VICTIMS)
+            append!(_DEFERRED_GEMM_VICTIMS, keep_def)
+        end
         for (k, p) in collect(_TK_GEMM_CACHE)
-            if include_pinned || !_is_entry_pinned(p)
+            if include_pinned
+                delete!(_TK_GEMM_CACHE, k)
+                _is_entry_busy(p) ? push!(_DEFERRED_GEMM_VICTIMS, p) : push!(p_out, p)
+            elseif !_is_entry_pinned(p) && !_is_entry_busy(p)
                 delete!(_TK_GEMM_CACHE, k)
                 push!(p_out, p)
             end
         end
         for (k, ps) in collect(_TK_GEMM_PTR_SCRATCH)
-            if include_pinned || !_is_entry_pinned(ps)
+            if include_pinned
+                delete!(_TK_GEMM_PTR_SCRATCH, k)
+                _is_entry_busy(ps) ? push!(_DEFERRED_GEMM_VICTIMS, ps) : push!(s_out, ps)
+            elseif !_is_entry_pinned(ps) && !_is_entry_busy(ps)
                 delete!(_TK_GEMM_PTR_SCRATCH, k)
                 push!(s_out, ps)
             end

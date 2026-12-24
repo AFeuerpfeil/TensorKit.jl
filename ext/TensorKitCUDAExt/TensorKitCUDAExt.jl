@@ -10,6 +10,7 @@ using TensorKit
 using TensorKit.Factorizations
 using TensorKit.Strided
 using TensorKit.Factorizations: AbstractAlgorithm
+# `TensorOperations` is also kept in scope for `_gemm_scalar` overloads shared with `MPSKitCUDAExt`.
 using TensorKit: SectorDict, Dictionary, TensorOperations, tensormaptype, scalar, similarstoragetype, AdjointTensorMap, scalartype, project_symmetric_and_check
 import TensorKit: randisometry, rand, randn, fill_braidingsubblock!
 

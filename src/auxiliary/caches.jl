@@ -15,20 +15,21 @@ function _cache_payload_size(inds::Indices)
 end
 
 # Internal hooks for GPU grouped-GEMM cache lifecycle (delegated via `Base.get_extension`
-# to avoid method overwrites in `TensorKitCUDAExt`).
+# and `Base.invokelatest` to avoid method overwrites and Julia 1.12+ world-age / binding-
+# partition issues when `TensorKitCUDAExt` is loaded after a caller's world age).
 function _reclaim_gpu_gemm_caches!(; include_pinned::Bool = false)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
-    isnothing(ext) || ext._reclaim_gemm_cache!(include_pinned)
+    isnothing(ext) || Base.invokelatest(() -> ext._reclaim_gemm_cache!(include_pinned))
     return nothing
 end
 function _unpin_gpu_gemm_stream!(stream)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
-    isnothing(ext) || ext._unpin_gpu_gemm_stream_ext!(stream)
+    isnothing(ext) || Base.invokelatest(() -> ext._unpin_gpu_gemm_stream_ext!(stream))
     return nothing
 end
 function _unpin_gpu_gemm_stream!(sid, stream)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
-    isnothing(ext) || ext._unpin_gpu_gemm_stream_ext!(sid, stream)
+    isnothing(ext) || Base.invokelatest(() -> ext._unpin_gpu_gemm_stream_ext!(sid, stream))
     return nothing
 end
 

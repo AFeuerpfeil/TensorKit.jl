@@ -167,7 +167,8 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
         ref_mp = mul!(copy(hCc), hAf, hBc, ComplexF32(1.0 + 0.5im), ComplexF32(0.25))
         @test norm(_gg_to_host(dCc) - ref_mp) <= 2.0e-4 * max(norm(ref_mp), 1.0)
 
-        # `_DenseGemmKey` hits across repeated `blockstructure(W)` calls
+        # `_DenseGemmKey` hits across repeated `blockstructure(W)` calls (including `Trivial`,
+        # where `blocksectors(W)` returns a fresh `OneOrNoneIterator` every call).
         WA, WB, WC = Vm ← Vk, Vk ← Vn, Vm ← Vn
         k1 = CUDAExt._make_dense_gemm_key(
             TensorKit.blockstructure(WA), TensorKit.blockstructure(WB), TensorKit.blockstructure(WC),
@@ -178,6 +179,28 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
             false, false, Float32, cid,
         )
         @test isequal(k1, k2) && hash(k1) == hash(k2)
+
+        WtA, WtB, WtC = ℂ^19 ← ℂ^23, ℂ^23 ← ℂ^17, ℂ^19 ← ℂ^17
+        kt1 = CUDAExt._make_dense_gemm_key(
+            TensorKit.blockstructure(WtA), TensorKit.blockstructure(WtB), TensorKit.blockstructure(WtC),
+            false, false, ComplexF32, cid,
+        )
+        kt2 = CUDAExt._make_dense_gemm_key(
+            TensorKit.blockstructure(WtA), TensorKit.blockstructure(WtB), TensorKit.blockstructure(WtC),
+            false, false, ComplexF32, cid,
+        )
+        @test isequal(kt1, kt2) && hash(kt1) == hash(kt2)
+
+        # Distinct `Trivial` `HomSpace`s with identical flattened `(m, n)` share the same key
+        kt3 = CUDAExt._make_dense_gemm_key(
+            TensorKit.blockstructure(ℂ^2 ⊗ ℂ^3 ← ℂ^4), TensorKit.blockstructure(ℂ^4 ← ℂ^6),
+            TensorKit.blockstructure(ℂ^2 ⊗ ℂ^3 ← ℂ^6), false, false, Float32, cid,
+        )
+        kt4 = CUDAExt._make_dense_gemm_key(
+            TensorKit.blockstructure(ℂ^6 ← ℂ^4), TensorKit.blockstructure(ℂ^4 ← ℂ^2 ⊗ ℂ^3),
+            TensorKit.blockstructure(ℂ^6 ← ℂ^2 ⊗ ℂ^3), false, false, Float32, cid,
+        )
+        @test isequal(kt3, kt4) && hash(kt3) == hash(kt4)
     end
 
     @timedtestset "Plan routing, singles, buckets, padded tiles & Int64 offsets" begin
@@ -252,6 +275,10 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
 
         p_unsup = CUDAExt._build_gemm_plan(first(_layout(route_shapes, false, false)), ctx; supported = false)
         @test !p_unsup.supported && isempty(p_unsup.singles) && isempty(p_unsup.buckets)
+        @test_throws ArgumentError CUDAExt._execute_gemm_plan!(
+            p_unsup, CuVector{Float32}(undef, 1), CuVector{Float32}(undef, 1), CuVector{Float32}(undef, 1),
+            1.0f0, 0.0f0, false, false,
+        )
 
         # Singles-only: parity across all dtypes/transposes, no pointer scratch allocated
         singles_shapes = [(96, 80, 72), (70, 90, 100), (70, 90, 100)]
@@ -410,6 +437,55 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
         TensorKit.empty_globalcaches!()
         @test isempty(CUDAExt._TK_GEMM_CACHE)
         @test isempty(CUDAExt._TK_GEMM_PTR_SCRATCH)
+
+        # `Trivial`-sector cache hit (no growth on repeat) + CUDA graph capture & replay
+        hAt = _gg_rand_tm(rng, ComplexF32, ℂ^80 ← ℂ^96)
+        hBt = _gg_rand_tm(rng, ComplexF32, ℂ^96 ← ℂ^72)
+        hCt = _gg_rand_tm(rng, ComplexF32, ℂ^80 ← ℂ^72)
+        dAt, dBt, dCt = _gg_to_gpu(hAt), _gg_to_gpu(hBt), _gg_to_gpu(hCt)
+        s_t = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        CUDA.stream!(() -> mul!(dCt, dAt, dBt, ComplexF32(1), ComplexF32(0)), s_t)
+        CUDA.stream!(() -> mul!(dCt, dAt, dBt, ComplexF32(1), ComplexF32(0)), s_t)
+        CUDA.synchronize(s_t)
+        @test length(CUDAExt._TK_GEMM_CACHE) == 1
+        g_t = _gg_capture(s_t) do
+            mul!(dCt, dAt, dBt, ComplexF32(-1), ComplexF32(0))
+        end
+        @test !isnothing(g_t)
+        @test length(CUDAExt._TK_GEMM_CACHE) == 1
+        TensorKit.empty_globalcaches!()
+        @test length(CUDAExt._TK_GEMM_CACHE) == 1
+        fill!(dCt.data, ComplexF32(NaN))
+        exec_t = CUDA.instantiate(g_t)
+        CUDA.launch(exec_t, CUDA.stream())
+        CUDA.synchronize()
+        ref_t = mul!(_gg_wide_tm(hCt), _gg_wide_tm(hAt), _gg_wide_tm(hBt), ComplexF64(-1), ComplexF64(0))
+        out_t = _gg_to_host(dCt)
+        @test all(isfinite, out_t.data)
+        @test norm(out_t - ref_t) <= 2.0e-4 * max(norm(ref_t), 1.0)
+        finalize(exec_t)
+        finalize(g_t)
+        TensorKit._unpin_gpu_gemm_stream!(s_t)
+        TensorKit.empty_globalcaches!()
+        @test isempty(CUDAExt._TK_GEMM_CACHE)
+
+        # In-flight lease protects plan from eviction/reclaim and defers forced reclaim cleanly
+        pl = CUDAExt._get_dense_mul_plan(
+            TensorKit.blockstructure(ℂ^16 ← ℂ^16),
+            TensorKit.blockstructure(ℂ^16 ← ℂ^16),
+            TensorKit.blockstructure(ℂ^16 ← ℂ^16),
+            false, false, Float32, ctx; lease = true,
+        )
+        @test pl.in_flight == 1
+        TensorKit.empty_globalcaches!()
+        @test length(CUDAExt._TK_GEMM_CACHE) == 1
+        TensorKit._reclaim_gpu_gemm_caches!(; include_pinned = true)
+        @test isempty(CUDAExt._TK_GEMM_CACHE)
+        @test any(v -> v === pl, CUDAExt._DEFERRED_GEMM_VICTIMS)
+        CUDAExt._release_gemm_plan!(pl)
+        @test pl.in_flight == 0
+        TensorKit.empty_globalcaches!()
+        @test isempty(CUDAExt._DEFERRED_GEMM_VICTIMS)
     end
 
     TensorKit._reclaim_gpu_gemm_caches!(; include_pinned = true)
