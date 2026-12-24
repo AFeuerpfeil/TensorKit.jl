@@ -63,8 +63,7 @@ end
     if bs isa Dictionary{Trivial}
         # `blocksectors(W)` for `Trivial` returns a `OneOrNoneIterator`, so `blockstructure(W)`
         # allocates a fresh `Indices{Trivial}` wrapper every call; key by its single `isbits` entry.
-        vals = getfield(bs, :values)
-        return (Trivial, length(vals) == 1 ? @inbounds(vals[1]) : nothing), nothing
+        return (Trivial, isempty(bs) ? nothing : first(bs)), nothing
     elseif bs isa Dictionary
         return getfield(bs, :indices), getfield(bs, :values)
     end
@@ -481,13 +480,18 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = false)::_G
         _TK_GEMM_PTR_SCRATCH[key] = fresh
         return (fresh, rep, ev, nothing, dgr)
     end
-    discard !== nothing && _free_ptr_scratch!(discard)
-    if replaced !== nothing
-        _with_valid_ctx(() -> CUDA.synchronize(st), replaced.ctx)
-        _free_ptr_scratch!(replaced)
-        dead_gr !== nothing && _sync_and_free_gemm_victims!(; graph_refs = dead_gr)
-    else
-        _sync_and_free_gemm_victims!(; ptrs = evicted, graph_refs = dead_gr)
+    try
+        discard !== nothing && _free_ptr_scratch!(discard)
+        if replaced !== nothing
+            _with_valid_ctx(() -> CUDA.synchronize(st), replaced.ctx)
+            _free_ptr_scratch!(replaced)
+            dead_gr !== nothing && _sync_and_free_gemm_victims!(; graph_refs = dead_gr)
+        else
+            _sync_and_free_gemm_victims!(; ptrs = evicted, graph_refs = dead_gr)
+        end
+    catch
+        lease && _release_ptr_scratch!(res)
+        rethrow()
     end
     return res
 end
@@ -526,8 +530,13 @@ function _cache_gemm_plan!(key, plan::_GemmPlan; lease::Bool = false)::_GemmPlan
         _TK_GEMM_CACHE[key] = plan
         return (plan, ev, nothing, dgr)
     end
-    discard !== nothing && _free_gemm_plan!(discard)
-    _sync_and_free_gemm_victims!(; plans = evicted, graph_refs = dead_gr)
+    try
+        discard !== nothing && _free_gemm_plan!(discard)
+        _sync_and_free_gemm_victims!(; plans = evicted, graph_refs = dead_gr)
+    catch
+        lease && _release_gemm_plan!(res)
+        rethrow()
+    end
     return res
 end
 

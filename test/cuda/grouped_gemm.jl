@@ -201,6 +201,7 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
             TensorKit.blockstructure(ℂ^6 ← ℂ^2 ⊗ ℂ^3), false, false, Float32, cid,
         )
         @test isequal(kt3, kt4) && hash(kt3) == hash(kt4)
+        @test CUDAExt._bs_identity(TensorKit.blockstructure(ℂ^0 ← ℂ^0)) == ((Trivial, nothing), nothing)
     end
 
     @timedtestset "Plan routing, singles, buckets, padded tiles & Int64 offsets" begin
