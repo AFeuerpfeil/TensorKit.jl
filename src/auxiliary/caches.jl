@@ -14,6 +14,24 @@ function _cache_payload_size(inds::Indices)
         _cache_payload_size(getfield(inds, :values))
 end
 
+# Internal hooks for GPU grouped-GEMM cache lifecycle (delegated via `Base.get_extension`
+# to avoid method overwrites in `TensorKitCUDAExt`).
+function _reclaim_gpu_gemm_caches!(; include_pinned::Bool = false)::Nothing
+    ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    isnothing(ext) || ext._reclaim_gemm_cache!(include_pinned)
+    return nothing
+end
+function _unpin_gpu_gemm_stream!(stream)::Nothing
+    ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    isnothing(ext) || ext._unpin_gpu_gemm_stream_ext!(stream)
+    return nothing
+end
+function _unpin_gpu_gemm_stream!(sid, stream)::Nothing
+    ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    isnothing(ext) || ext._unpin_gpu_gemm_stream_ext!(sid, stream)
+    return nothing
+end
+
 """
     empty_globalcaches!()
 
@@ -27,6 +45,7 @@ See also [`global_cache_info`](@ref) to display the status.
 """
 function empty_globalcaches!()
     MemoizationKit.empty_caches!(TensorKit)
+    _reclaim_gpu_gemm_caches!()
     return nothing
 end
 

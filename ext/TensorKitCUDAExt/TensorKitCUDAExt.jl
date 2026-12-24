@@ -10,7 +10,7 @@ using TensorKit
 using TensorKit.Factorizations
 using TensorKit.Strided
 using TensorKit.Factorizations: AbstractAlgorithm
-using TensorKit: SectorDict, tensormaptype, scalar, similarstoragetype, AdjointTensorMap, scalartype, project_symmetric_and_check
+using TensorKit: SectorDict, Dictionary, TensorOperations, tensormaptype, scalar, similarstoragetype, AdjointTensorMap, scalartype, project_symmetric_and_check
 import TensorKit: randisometry, rand, randn, fill_braidingsubblock!
 
 using TensorKit: MatrixAlgebraKit
@@ -18,6 +18,8 @@ using TensorKit: MatrixAlgebraKit
 using Random
 
 include("cutensormap.jl")
+include("grouped_gemm_cache.jl")
+include("grouped_gemm.jl")
 
 function TensorKit._nrm2!(
         out::CuVector{R}, x::cuBLAS.StridedCuVecOrDenseMat{T}
