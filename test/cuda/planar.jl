@@ -78,10 +78,12 @@ for V in spacelist
     I = sectortype(first(V))
     Istr = type_repr(I)
     @timedtestset "planartrace + CUDA with symmetry: $Istr" begin
-        # (space, p, q) for a trace of neighbouring legs and a nested trace
+        # (space, p, q) for a trace of neighbouring legs and a nested trace;
+        # mirror `test/tensors/contractions.jl` using `V[3] ⊗ V[4] ⊗ V[5]` for module fusion
+        W = V[3] ⊗ V[4] ⊗ V[5] ← V[3] ⊗ V[4] ⊗ V[5]
         cases = (
-            (V[1] ⊗ V[2] ⊗ V[3] ← V[4] ⊗ V[3], ((1, 2), (4,)), ((3,), (5,))),
-            (V[1] ⊗ V[2] ⊗ V[3] ⊗ V[4] ← V[3] ⊗ V[4], ((1,), (2,)), ((3, 4), (5, 6))),
+            (W, ((1, 2), (4, 5)), ((3,), (6,))),
+            (W, ((1,), (4,)), ((2, 3), (5, 6))),
         )
         for (W, p, q) in cases, (α, β) in ((0.7, 0.3), (1.0, 0.0))
             A = randn(ComplexF64, W)
