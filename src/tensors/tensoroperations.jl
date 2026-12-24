@@ -22,7 +22,8 @@ end
 # Only call `tensorfree!` on owned temporaries (the same contract as for `TensorMap`);
 # this forwards directly to freeing the underlying parent tensor.
 function TO.tensorfree!(t::AdjointTensorMap, allocator = TO.DefaultAllocator())
-    return TO.tensorfree!(parent(t), allocator)
+    TO.tensorfree!(parent(t), allocator)
+    return nothing
 end
 
 TO.tensorscalar(t::AbstractTensorMap) = scalar(t)
@@ -527,6 +528,43 @@ end
     return mul!(Cmat, Amat, Bmat, αn, βn)
 end
 
+@inline function _generic_blas_contract_with_B!(
+        C, Anew, Bnew, pAB, αn, βn, backend, allocator, copyC::Bool, ipAB, ::Type{TC}
+    ) where {TC}
+    if copyC
+        Cnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
+        try
+            mul!(Cnew, Anew, Bnew, One(), Zero())
+            TO.tensoradd!(C, Cnew, pAB, false, αn, βn, backend, allocator)
+        finally
+            TO.tensorfree!(Cnew, allocator)
+        end
+    else
+        Cnew = permute(C, ipAB)
+        mul!(Cnew, Anew, Bnew, αn, βn)
+    end
+    return nothing
+end
+
+@inline function _generic_blas_contract_with_A!(
+        C, Anew, B, pB, conjB::Bool, pAB, αn, βn, backend, allocator,
+        copyB::Bool, twistmaskB, copyC::Bool, ipAB, ::Type{TC}
+    ) where {TC}
+    if copyB
+        Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
+        try
+            permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
+            _generic_blas_contract_with_B!(C, Anew, Bnew, pAB, αn, βn, backend, allocator, copyC, ipAB, TC)
+        finally
+            TO.tensorfree!(Bnew, allocator)
+        end
+    else
+        Bnew = conjB ? permute(adjoint(B), adjointtensorindices(B, pB)) : permute(B, pB)
+        _generic_blas_contract_with_B!(C, Anew, Bnew, pAB, αn, βn, backend, allocator, copyC, ipAB, TC)
+    end
+    return nothing
+end
+
 @noinline function _generic_blas_contract!(
         C::AbstractTensorMap,
         A::AbstractTensorMap, pA::Index2Tuple, conjA::Bool,
@@ -536,45 +574,73 @@ end
         copyA::Bool, twistmaskA, copyB::Bool, twistmaskB, copyC::Bool, ipAB, cp
     )
     TC = scalartype(C)
-    Aalloc = nothing
-    Balloc = nothing
     try
-        # Bring A in the correct form for BLAS contraction
         if copyA
             Anew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
-            Aalloc = Anew
-            permute_twist!(Anew, A, pA, conjA, twistmaskA, backend, allocator)
-        else
-            Anew = conjA ? permute(adjoint(A), adjointtensorindices(A, pA)) : permute(A, pA)
-        end
-
-        # Bring B in the correct form for BLAS contraction
-        if copyB
-            Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
-            Balloc = Bnew
-            permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
-        else
-            Bnew = conjB ? permute(adjoint(B), adjointtensorindices(B, pB)) : permute(B, pB)
-        end
-
-        if copyC
-            Cnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
             try
-                mul!(Cnew, Anew, Bnew, One(), Zero())
-                TO.tensoradd!(C, Cnew, pAB, false, αn, βn, backend, allocator)
+                permute_twist!(Anew, A, pA, conjA, twistmaskA, backend, allocator)
+                _generic_blas_contract_with_A!(
+                    C, Anew, B, pB, conjB, pAB, αn, βn, backend, allocator,
+                    copyB, twistmaskB, copyC, ipAB, TC
+                )
             finally
-                TO.tensorfree!(Cnew, allocator)
+                TO.tensorfree!(Anew, allocator)
             end
         else
-            Cnew = permute(C, ipAB)
-            mul!(Cnew, Anew, Bnew, αn, βn)
+            Anew = conjA ? permute(adjoint(A), adjointtensorindices(A, pA)) : permute(A, pA)
+            _generic_blas_contract_with_A!(
+                C, Anew, B, pB, conjB, pAB, αn, βn, backend, allocator,
+                copyB, twistmaskB, copyC, ipAB, TC
+            )
         end
     finally
-        !isnothing(Balloc) && TO.tensorfree!(Balloc, allocator)
-        !isnothing(Aalloc) && TO.tensorfree!(Aalloc, allocator)
         TO.allocator_reset!(allocator, cp)
     end
     return C
+end
+
+@noinline function _dense_blas_contract_with_B!(
+        C, A, pA, conjA::Bool, Anew, dataA, bsA, adjA::Bool,
+        B, pB, conjB::Bool, Bnew, dataB, bsB, adjB::Bool,
+        pAB, αn, βn, backend, allocator, copyC::Bool, ipAB, ::Type{TC}
+    ) where {TC}
+    if copyC
+        Cnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
+        try
+            _dense_block_mul!(
+                Cnew.data, blockstructure(space(Cnew)),
+                dataA, bsA, adjA,
+                dataB, bsB, adjB,
+                one(TC), zero(TC)
+            )
+            TO.tensoradd!(C, Cnew, pAB, false, αn, βn, backend, allocator)
+        finally
+            TO.tensorfree!(Cnew, allocator)
+        end
+    elseif _can_convert_scalar(TC, _blasscalar(αn)) && _can_convert_scalar(TC, _blasscalar(βn))
+        if C isa AdjointTensorMap
+            Cp = parent(C)
+            pC_data = (adjointtensorindices(C, ipAB[2]), adjointtensorindices(C, ipAB[1]))
+            bsC = pC_data == (codomainind(Cp), domainind(Cp)) ? blockstructure(space(Cp)) : blockstructure(permute(space(Cp), pC_data))
+            _dense_block_mul!(
+                Cp.data, bsC,
+                dataB, bsB, !adjB,
+                dataA, bsA, !adjA,
+                _to_scalar(TC, _blasscalar(conj(αn))), _to_scalar(TC, _blasscalar(conj(βn)))
+            )
+        else
+            bsC = ipAB == (codomainind(C), domainind(C)) ? blockstructure(space(C)) : blockstructure(permute(space(C), ipAB))
+            _dense_block_mul!(
+                C.data, bsC,
+                dataA, bsA, adjA,
+                dataB, bsB, adjB,
+                _to_scalar(TC, _blasscalar(αn)), _to_scalar(TC, _blasscalar(βn))
+            )
+        end
+    else
+        _wide_scalar_blas_mul!(C, A, pA, conjA, Anew, B, pB, conjB, Bnew, ipAB, αn, βn)
+    end
+    return nothing
 end
 
 function _blas_contract!(
@@ -602,66 +668,55 @@ function _blas_contract!(
     cp = TO.allocator_checkpoint!(allocator)
 
     if C isa _DenseOrAdjTM && A isa TensorMap && B isa TensorMap
-        Anew = nothing
-        Bnew = nothing
         try
             if copyA
                 Anew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
-                permute_twist!(Anew, A, pA, conjA, twistmaskA, backend, allocator)
-                dataA, bsA, adjA = Anew.data, blockstructure(space(Anew)), false
-            else
-                bsA = _blas_blockstructure(A, pA, conjA)
-                dataA, adjA = A.data, conjA
-            end
-
-            if copyB
-                Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
-                permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
-                dataB, bsB, adjB = Bnew.data, blockstructure(space(Bnew)), false
-            else
-                bsB = _blas_blockstructure(B, pB, conjB)
-                dataB, adjB = B.data, conjB
-            end
-
-            if copyC
-                Cnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
                 try
-                    _dense_block_mul!(
-                        Cnew.data, blockstructure(space(Cnew)),
-                        dataA, bsA, adjA,
-                        dataB, bsB, adjB,
-                        one(TC), zero(TC)
-                    )
-                    TO.tensoradd!(C, Cnew, pAB, false, αn, βn, backend, allocator)
+                    permute_twist!(Anew, A, pA, conjA, twistmaskA, backend, allocator)
+                    dataA, bsA, adjA = Anew.data, blockstructure(space(Anew)), false
+                    if copyB
+                        Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
+                        try
+                            permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
+                            _dense_blas_contract_with_B!(
+                                C, A, pA, conjA, Anew, dataA, bsA, adjA,
+                                B, pB, conjB, Bnew, Bnew.data, blockstructure(space(Bnew)), false,
+                                pAB, αn, βn, backend, allocator, copyC, ipAB, TC
+                            )
+                        finally
+                            TO.tensorfree!(Bnew, allocator)
+                        end
+                    else
+                        _dense_blas_contract_with_B!(
+                            C, A, pA, conjA, Anew, dataA, bsA, adjA,
+                            B, pB, conjB, nothing, B.data, _blas_blockstructure(B, pB, conjB), conjB,
+                            pAB, αn, βn, backend, allocator, copyC, ipAB, TC
+                        )
+                    end
                 finally
-                    TO.tensorfree!(Cnew, allocator)
+                    TO.tensorfree!(Anew, allocator)
                 end
-            elseif _can_convert_scalar(TC, _blasscalar(αn)) && _can_convert_scalar(TC, _blasscalar(βn))
-                if C isa AdjointTensorMap
-                    Cp = parent(C)
-                    pC_data = (adjointtensorindices(C, ipAB[2]), adjointtensorindices(C, ipAB[1]))
-                    bsC = pC_data == (codomainind(Cp), domainind(Cp)) ? blockstructure(space(Cp)) : blockstructure(permute(space(Cp), pC_data))
-                    _dense_block_mul!(
-                        Cp.data, bsC,
-                        dataB, bsB, !adjB,
-                        dataA, bsA, !adjA,
-                        _to_scalar(TC, _blasscalar(conj(αn))), _to_scalar(TC, _blasscalar(conj(βn)))
+            elseif copyB
+                dataA, bsA, adjA = A.data, _blas_blockstructure(A, pA, conjA), conjA
+                Bnew = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
+                try
+                    permute_twist!(Bnew, B, pB, conjB, twistmaskB, backend, allocator)
+                    _dense_blas_contract_with_B!(
+                        C, A, pA, conjA, nothing, dataA, bsA, adjA,
+                        B, pB, conjB, Bnew, Bnew.data, blockstructure(space(Bnew)), false,
+                        pAB, αn, βn, backend, allocator, copyC, ipAB, TC
                     )
-                else
-                    bsC = ipAB == (codomainind(C), domainind(C)) ? blockstructure(space(C)) : blockstructure(permute(space(C), ipAB))
-                    _dense_block_mul!(
-                        C.data, bsC,
-                        dataA, bsA, adjA,
-                        dataB, bsB, adjB,
-                        _to_scalar(TC, _blasscalar(αn)), _to_scalar(TC, _blasscalar(βn))
-                    )
+                finally
+                    TO.tensorfree!(Bnew, allocator)
                 end
             else
-                _wide_scalar_blas_mul!(C, A, pA, conjA, Anew, B, pB, conjB, Bnew, ipAB, αn, βn)
+                _dense_blas_contract_with_B!(
+                    C, A, pA, conjA, nothing, A.data, _blas_blockstructure(A, pA, conjA), conjA,
+                    B, pB, conjB, nothing, B.data, _blas_blockstructure(B, pB, conjB), conjB,
+                    pAB, αn, βn, backend, allocator, copyC, ipAB, TC
+                )
             end
         finally
-            !isnothing(Bnew) && TO.tensorfree!(Bnew, allocator)
-            !isnothing(Anew) && TO.tensorfree!(Anew, allocator)
             TO.allocator_reset!(allocator, cp)
         end
         return C

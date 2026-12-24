@@ -230,6 +230,7 @@ const TRANSFORMER_THREADS = Ref(1)
 get_num_transformer_threads() = timers_enabled() ? 1 : TRANSFORMER_THREADS[]
 
 function set_num_transformer_threads(n::Int)
+    n < 1 && throw(ArgumentError(lazy"number of transformer threads must be at least 1, got $n"))
     N = Base.Threads.nthreads()
     if n > N
         n = N

@@ -103,7 +103,12 @@ function check_balanced_and_exception_safe(f; min_allocs::Int = 1)
             if e isa InjectedAllocError
                 threw = e.n == k
             elseif e isa CompositeException
-                threw = any(ex -> ex isa TaskFailedException && ex.task.exception isa InjectedAllocError, e.exceptions)
+                threw = any(
+                    ex -> ex isa TaskFailedException &&
+                        ex.task.exception isa InjectedAllocError &&
+                        ex.task.exception.n == k,
+                    e.exceptions
+                )
             else
                 rethrow()
             end
@@ -146,6 +151,30 @@ end
         @test alloc.allocs >= 1
         @test is_balanced(alloc)
         @test isempty(buf)
+
+        # Mixed `copyA = false, copyB = true` (both `copyC = false` and `copyC = true`)
+        Am = randn(Float64, V1 ⊗ V2 ← V3)
+        Bm = randn(Float64, V4 ⊗ V3 ⊗ V5)
+        @tensor Cm0ref[a b; d e] := Am[a b; c] * Bm[d c e]
+        Cm0 = similar(Cm0ref)
+        check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            fill!(Cm0, 0.0)
+            TO.tensorcontract!(
+                Cm0, Am, ((1, 2), (3,)), false, Bm, ((2,), (1, 3)), false, ((1, 2), (3, 4)),
+                1.0, 0.0, TO.DefaultBackend(), alloc
+            )
+            @test Cm0 ≈ Cm0ref
+        end
+        @tensor Cm1ref[a e; b d] := Am[a b; c] * Bm[d c e]
+        Cm1 = similar(Cm1ref)
+        check_balanced_and_exception_safe(; min_allocs = 2) do alloc
+            fill!(Cm1, 0.0)
+            TO.tensorcontract!(
+                Cm1, Am, ((1, 2), (3,)), false, Bm, ((2,), (1, 3)), false, ((1, 4), (2, 3)),
+                1.0, 0.0, TO.DefaultBackend(), alloc
+            )
+            @test Cm1 ≈ Cm1ref
+        end
     end
 
     # `_generic_blas_contract!` path (non-`TensorMap` operand `BraidingTensor`)
@@ -222,6 +251,13 @@ end
             dst_s, src_s, p2, false, xf_add, 1.0, 0.0, TO.DefaultBackend(), alloc, 2
         )
     end
+    for nbad in (0, -1)
+        alloc = TrackingAllocator()
+        add_transform_kernel!(
+            dst_s, src_s, p2, false, xf_add, 1.0, 0.0, TO.DefaultBackend(), alloc, nbad
+        )
+        @test alloc.allocs == 0 && is_balanced(alloc)
+    end
 
     # `trace_transform_kernel!` with partial buffer allocation failure (ntasks = 2);
     # use a (2, 2) destination so Fibonacci recoupling has `size(U, 1) > 1` (`buffersize > 0`).
@@ -236,6 +272,16 @@ end
             dst_tr, src_tr, ptr, qtr, xf_tr, 1.0, 0.0, TO.DefaultBackend(), alloc, 2
         )
     end
+    for nbad in (0, -1)
+        alloc = TrackingAllocator()
+        trace_transform_kernel!(
+            dst_tr, src_tr, ptr, qtr, xf_tr, 1.0, 0.0, TO.DefaultBackend(), alloc, nbad
+        )
+        @test alloc.allocs == 0 && is_balanced(alloc)
+    end
+
+    @test_throws ArgumentError TensorKit.set_num_transformer_threads(0)
+    @test_throws ArgumentError TensorKit.set_num_transformer_threads(-1)
 end
 
 @timedtestset "tensorfree! forwarding on AdjointTensorMap" begin
@@ -271,4 +317,42 @@ end
     @test adjoint(dr) === dr
     @test TO.tensorfree!(adjoint(dr), alloc) === nothing
     @test is_balanced(alloc)
+end
+
+struct InjectedFreeError <: Exception end
+struct ThrowOnFirstFreeAllocator{T}
+    inner::T
+    armed::Base.RefValue{Bool}
+end
+TO.tensoralloc(::Type{A}, s, t::Val{true}, a::ThrowOnFirstFreeAllocator) where {A <: AbstractArray} =
+    TO.tensoralloc(A, s, t, a.inner)
+TO.tensoralloc(::Type{A}, s, t::Val{false}, a::ThrowOnFirstFreeAllocator) where {A <: AbstractArray} =
+    TO.tensoralloc(A, s, t, a.inner)
+TO.allocator_checkpoint!(a::ThrowOnFirstFreeAllocator) = TO.allocator_checkpoint!(a.inner)
+TO.allocator_reset!(a::ThrowOnFirstFreeAllocator, cp) = TO.allocator_reset!(a.inner, cp)
+function TO.tensorfree!(buf::AbstractArray, a::ThrowOnFirstFreeAllocator)
+    TO.tensorfree!(buf, a.inner)
+    if a.armed[]
+        a.armed[] = false
+        throw(InjectedFreeError())
+    end
+    return nothing
+end
+
+@timedtestset "Nested finally: throwing tensorfree! does not skip later frees or reset" begin
+    using .TestSetup: VRepU₁
+    V1, V2, V3, V4, V5 = VRepU₁
+    A = randn(Float64, V1 ⊗ V3 ⊗ V2)
+    B = randn(Float64, V4 ⊗ V3' ⊗ V5)
+    @tensor Cref[a e; b d] := A[a c b] * B[d c e]
+    C = similar(Cref)
+    buf = TO.BufferAllocator()
+    ta = ThrowOnFirstFreeAllocator(TrackingAllocator(buf), Ref(true))
+    @test_throws InjectedFreeError TO.tensorcontract!(
+        C, A, ((1, 3), (2,)), false, B, ((2,), (1, 3)), false, ((1, 4), (2, 3)),
+        1.0, 0.0, TO.DefaultBackend(), ta
+    )
+    @test ta.inner.allocs >= 3
+    @test is_balanced(ta.inner)
+    @test isempty(buf)
 end

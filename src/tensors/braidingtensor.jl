@@ -232,34 +232,31 @@ function planarcontract!(
     # that swaps the two contracted legs, producing the R-symbol that A encodes. Naively
     # using a single `braid!` is wrong: it would resolve cyclic moves as crossings and
     # pick up spurious R-symbol factors.
+    levelsA = A.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
+    N = numind(B)
+    levels = (
+        levelsA[cindA[1]], levelsA[cindA[2]],
+        ntuple(Returns(3), N - 2)...,
+    )
+    pbraid = ((2, 1), ntuple(i -> i + 2, N - 2))
     B_in_layout = (cindB == codB && oindB == domB)
-    cp = TO.allocator_checkpoint!(allocator)
-    Balloc = nothing
-    try
-        if B_in_layout
-            B′ = B
-        else
+    if B_in_layout
+        braid!(C, B, pbraid, levels, α, β, backend, allocator)
+    else
+        cp = TO.allocator_checkpoint!(allocator)
+        try
             B′ = TO.tensoralloc_add(
                 scalartype(B), B, (cindB, oindB), false, Val(true), allocator
             )
-            Balloc = B′
-            transpose!(B′, B, (cindB, oindB), One(), Zero(), backend, allocator)
+            try
+                transpose!(B′, B, (cindB, oindB), One(), Zero(), backend, allocator)
+                braid!(C, B′, pbraid, levels, α, β, backend, allocator)
+            finally
+                TO.tensorfree!(B′, allocator)
+            end
+        finally
+            TO.allocator_reset!(allocator, cp)
         end
-
-        levelsA = A.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
-        N = numind(B)
-        levels = (
-            levelsA[cindA[1]], levelsA[cindA[2]],
-            ntuple(Returns(3), N - 2)...,
-        )
-
-        braid!(
-            C, B′, ((2, 1), ntuple(i -> i + 2, N - 2)),
-            levels, α, β, backend, allocator
-        )
-    finally
-        !isnothing(Balloc) && TO.tensorfree!(Balloc, allocator)
-        TO.allocator_reset!(allocator, cp)
     end
     return C
 end
@@ -297,35 +294,32 @@ function planarcontract!(
     # using a single `braid!` is wrong: it would resolve cyclic moves as crossings and
     # pick up spurious R-symbol factors.
 
+    levelsB = B.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
+    N = numind(A)
+    M = N - 2
+    levels = (
+        ntuple(Returns(3), M)...,
+        levelsB[cindB[1]], levelsB[cindB[2]],
+    )
+    pbraid = (ntuple(identity, M), (N, N - 1))
     A_in_layout = (oindA == codA && cindA == domA)
-    cp = TO.allocator_checkpoint!(allocator)
-    Aalloc = nothing
-    try
-        if A_in_layout
-            A′ = A
-        else
+    if A_in_layout
+        braid!(C, A, pbraid, levels, α, β, backend, allocator)
+    else
+        cp = TO.allocator_checkpoint!(allocator)
+        try
             A′ = TO.tensoralloc_add(
                 scalartype(A), A, (oindA, cindA), false, Val(true), allocator
             )
-            Aalloc = A′
-            transpose!(A′, A, (oindA, cindA), One(), Zero(), backend, allocator)
+            try
+                transpose!(A′, A, (oindA, cindA), One(), Zero(), backend, allocator)
+                braid!(C, A′, pbraid, levels, α, β, backend, allocator)
+            finally
+                TO.tensorfree!(A′, allocator)
+            end
+        finally
+            TO.allocator_reset!(allocator, cp)
         end
-
-        levelsB = B.adjoint ? (1, 2, 2, 1) : (2, 1, 1, 2)
-        N = numind(A)
-        M = N - 2
-        levels = (
-            ntuple(Returns(3), M)...,
-            levelsB[cindB[1]], levelsB[cindB[2]],
-        )
-
-        braid!(
-            C, A′, (ntuple(identity, M), (N, N - 1)),
-            levels, α, β, backend, allocator
-        )
-    finally
-        !isnothing(Aalloc) && TO.tensorfree!(Aalloc, allocator)
-        TO.allocator_reset!(allocator, cp)
     end
     return C
 end

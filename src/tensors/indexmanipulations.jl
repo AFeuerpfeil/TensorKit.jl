@@ -732,6 +732,18 @@ get_num_transformer_threads(t::AbstractTensorMap) =
 
 # The kernel operates on the subblocks addressed by position, so that for `TensorMap`s this only
 # depends on `numind`, `eltype` and the transformer data, not on the sectortype.
+# Free `buffers[lo:hi]` in reverse order using nested `try/finally` so a throwing
+# `tensorfree!` cannot skip releasing the remaining buffers.
+function _free_buffers!(buffers::Vector, hi::Int, lo::Int, allocator)
+    hi < lo && return nothing
+    try
+        TO.tensorfree!(@inbounds(buffers[hi]), allocator)
+    finally
+        _free_buffers!(buffers, hi - 1, lo, allocator)
+    end
+    return nothing
+end
+
 const TransformSubblocks = Union{StridedSubblocks, SubblockIterator}
 @noinline function add_transform_kernel!(
         dst::TransformSubblocks, src::TransformSubblocks, p, conjsrc::Bool,
@@ -747,29 +759,31 @@ const TransformSubblocks = Union{StridedSubblocks, SubblockIterator}
         # serial), allocated on the calling thread before any task spawns, so that also
         # allocators that are not thread-safe can be used.
         nbuf = min(length(transformer.data), ntasks)
-        nbuf == 0 && return nothing
+        nbuf <= 0 && return nothing
         cp = TO.allocator_checkpoint!(allocator)
         try
             firstbuf = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
                 storagetype(dst), bufsize, Val(true), allocator
             )
-            buffers = Vector{typeof(firstbuf)}(undef, nbuf)
-            @inbounds buffers[1] = firstbuf
-            nalloc = 1
             try
-                for i in 2:nbuf
-                    @inbounds buffers[i] = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
-                        storagetype(dst), bufsize, Val(true), allocator
-                    )
-                    nalloc = i
-                end
-                taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
-                    _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+                buffers = Vector{typeof(firstbuf)}(undef, nbuf)
+                @inbounds buffers[1] = firstbuf
+                nalloc = 1
+                try
+                    for i in 2:nbuf
+                        @inbounds buffers[i] = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
+                            storagetype(dst), bufsize, Val(true), allocator
+                        )
+                        nalloc = i
+                    end
+                    taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
+                        _add_transform_block!(dst, src, p, conjsrc, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+                    end
+                finally
+                    _free_buffers!(buffers, nalloc, 2, allocator)
                 end
             finally
-                for i in nalloc:-1:1
-                    TO.tensorfree!(@inbounds(buffers[i]), allocator)
-                end
+                TO.tensorfree!(firstbuf, allocator)
             end
         finally
             TO.allocator_reset!(allocator, cp)

@@ -113,29 +113,31 @@ function trace_transform_kernel!(
     else
         # see `add_transform_kernel!` for the workspace strategy
         nbuf = min(length(transformer.data), ntasks)
-        nbuf == 0 && return nothing
+        nbuf <= 0 && return nothing
         cp = TO.allocator_checkpoint!(allocator)
         try
             firstbuf = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
                 storagetype(dst), bufsize, Val(true), allocator
             )
-            buffers = Vector{typeof(firstbuf)}(undef, nbuf)
-            @inbounds buffers[1] = firstbuf
-            nalloc = 1
             try
-                for i in 2:nbuf
-                    @inbounds buffers[i] = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
-                        storagetype(dst), bufsize, Val(true), allocator
-                    )
-                    nalloc = i
-                end
-                taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
-                    _trace_transform_block!(dst, src, p, q, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+                buffers = Vector{typeof(firstbuf)}(undef, nbuf)
+                @inbounds buffers[1] = firstbuf
+                nalloc = 1
+                try
+                    for i in 2:nbuf
+                        @inbounds buffers[i] = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc(
+                            storagetype(dst), bufsize, Val(true), allocator
+                        )
+                        nalloc = i
+                    end
+                    taskforeach(transformer.data, buffers) do (U, inds_dst, inds_src), buffer
+                        _trace_transform_block!(dst, src, p, q, U, inds_dst, inds_src, buffer, α, β, backend, allocator)
+                    end
+                finally
+                    _free_buffers!(buffers, nalloc, 2, allocator)
                 end
             finally
-                for i in nalloc:-1:1
-                    TO.tensorfree!(@inbounds(buffers[i]), allocator)
-                end
+                TO.tensorfree!(firstbuf, allocator)
             end
         finally
             TO.allocator_reset!(allocator, cp)
@@ -236,6 +238,45 @@ function planarcontract!(
     return _planarcontract_nonbosonic!(C, A, pA, B, pB, pAB, α, β, backend, allocator)
 end
 
+@inline function _planarcontract_with_B!(
+        C, A′, B′, oindA, oindB, pAB′, α, β, backend, allocator
+    )
+    if _isdirectoutput(pAB′, length(oindA))
+        mul!(C, A′, B′, α, β)
+    else # as in `blas_contract!`, a non-trivial `pAB` requires an intermediate
+        AB = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_contract(
+            scalartype(C), A′, (codomainind(A′), domainind(A′)), false,
+            B′, (codomainind(B′), domainind(B′)), false,
+            TO.trivialpermutation(length(oindA), length(oindB)), Val(true), allocator
+        )
+        try
+            mul!(AB, A′, B′, One(), Zero())
+            transpose!(C, AB, pAB′, α, β, backend, allocator)
+        finally
+            TO.tensorfree!(AB, allocator)
+        end
+    end
+    return C
+end
+
+@inline function _planarcontract_with_A!(
+        C, A′, B, B_in_layout::Bool, oindA, cindB, oindB, pAB′, α, β, backend, allocator
+    )
+    if B_in_layout
+        return _planarcontract_with_B!(C, A′, B, oindA, oindB, pAB′, α, β, backend, allocator)
+    else
+        B′ = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(
+            scalartype(B), B, (cindB, oindB), false, Val(true), allocator
+        )
+        try
+            transpose!(B′, B, (cindB, oindB), One(), Zero(), backend, allocator)
+            return _planarcontract_with_B!(C, A′, B′, oindA, oindB, pAB′, α, β, backend, allocator)
+        finally
+            TO.tensorfree!(B′, allocator)
+        end
+    end
+end
+
 @noinline function _planarcontract_nonbosonic!(
         C::AbstractTensorMap,
         A::AbstractTensorMap, pA::Index2Tuple,
@@ -250,47 +291,21 @@ end
         B_in_layout = (cindB, oindB) == (codomainind(B), domainind(B))
 
         cp = TO.allocator_checkpoint!(allocator)
-        Aalloc = nothing
-        Balloc = nothing
         try
             if A_in_layout
-                A′ = A
+                _planarcontract_with_A!(C, A, B, B_in_layout, oindA, cindB, oindB, pAB′, α, β, backend, allocator)
             else
                 A′ = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(
                     scalartype(A), A, (oindA, cindA), false, Val(true), allocator
                 )
-                Aalloc = A′
-                transpose!(A′, A, (oindA, cindA), One(), Zero(), backend, allocator)
-            end
-
-            if B_in_layout
-                B′ = B
-            else
-                B′ = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_add(
-                    scalartype(B), B, (cindB, oindB), false, Val(true), allocator
-                )
-                Balloc = B′
-                transpose!(B′, B, (cindB, oindB), One(), Zero(), backend, allocator)
-            end
-
-            if _isdirectoutput(pAB′, length(oindA))
-                mul!(C, A′, B′, α, β)
-            else # as in `blas_contract!`, a non-trivial `pAB` requires an intermediate
-                AB = @timeit_debug GLOBAL_TIMER "alloc: buffers" TO.tensoralloc_contract(
-                    scalartype(C), A′, (codomainind(A′), domainind(A′)), false,
-                    B′, (codomainind(B′), domainind(B′)), false,
-                    TO.trivialpermutation(length(oindA), length(oindB)), Val(true), allocator
-                )
                 try
-                    mul!(AB, A′, B′, One(), Zero())
-                    transpose!(C, AB, pAB′, α, β, backend, allocator)
+                    transpose!(A′, A, (oindA, cindA), One(), Zero(), backend, allocator)
+                    _planarcontract_with_A!(C, A′, B, B_in_layout, oindA, cindB, oindB, pAB′, α, β, backend, allocator)
                 finally
-                    TO.tensorfree!(AB, allocator)
+                    TO.tensorfree!(A′, allocator)
                 end
             end
         finally
-            !isnothing(Balloc) && TO.tensorfree!(Balloc, allocator)
-            !isnothing(Aalloc) && TO.tensorfree!(Aalloc, allocator)
             TO.allocator_reset!(allocator, cp)
         end
     end
