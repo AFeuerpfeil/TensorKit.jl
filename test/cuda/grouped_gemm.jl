@@ -42,7 +42,7 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
                 (m1.name in hook_names || m2.name in hook_names || m1.name in (:hash, :isequal))
         end
         @test isempty(gg_ambs)
-        @test isempty(Test.detect_ambiguities(TensorKit._dense_block_mul!))
+        @test isempty(filter(p -> p[1].name === :_dense_block_mul! || p[2].name === :_dense_block_mul!, ambs))
         Aqua.test_piracies(TensorKit)
     end
 
@@ -94,7 +94,7 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
                     ref_adj = mul!(adjoint(_gg_wide_tm(hCp)), _gg_wide_tm(hA), _gg_wide_tm(hB), _gg_wide(T)(α), _gg_wide(T)(β))
                     @test norm(_gg_to_host(adjoint(dCp)) - ref_adj) <= tol * max(norm(ref_adj), 1.0)
 
-                    # Multi-leg tensorcontract! via @tensor (exercises _blas_contract! -> _dense_block_mul!)
+                    # Multi-leg tensorcontract! & @tensor (exercises _blas_contract! -> _dense_block_mul!)
                     if T === Float32 || T === ComplexF32
                         V1, V2, V3 = Vm, Vk, Vn
                         tA = _gg_rand_tm(rng, T, V1 ⊗ V2 ← V2)
@@ -102,12 +102,17 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
                         tC = _gg_rand_tm(rng, T, V1 ⊗ V2 ← V3)
                         dtC = _gg_to_gpu(tC)
                         dtA, dtB = _gg_to_gpu(tA), _gg_to_gpu(tB)
-                        @tensor dtC[i, j; l] = α * dtA[i, j; k] * dtB[k; l] + β * dtC[i, j; l]
+                        TO.tensorcontract!(dtC, dtA, ((1, 2), (3,)), false, dtB, ((1,), (2,)), false, ((1, 2), (3,)), α, β)
                         htC = _gg_wide_tm(tC)
                         htA, htB = _gg_wide_tm(tA), _gg_wide_tm(tB)
                         αw, βw = _gg_wide(T)(α), _gg_wide(T)(β)
-                        @tensor htC[i, j; l] = αw * htA[i, j; k] * htB[k; l] + βw * htC[i, j; l]
+                        TO.tensorcontract!(htC, htA, ((1, 2), (3,)), false, htB, ((1,), (2,)), false, ((1, 2), (3,)), αw, βw)
                         @test norm(_gg_to_host(dtC) - htC) <= tol * max(norm(htC), 1.0)
+
+                        # Permuted multi-leg @tensor contraction (copyC path in _blas_contract!)
+                        @tensor dtP[j, l; i] := α * dtA[i, j; k] * dtB[k; l]
+                        @tensor htP[j, l; i] := αw * htA[i, j; k] * htB[k; l]
+                        @test norm(_gg_to_host(dtP) - htP) <= tol * max(norm(htP), 1.0)
                     end
                 end
             end
