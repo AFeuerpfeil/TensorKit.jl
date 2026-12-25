@@ -280,14 +280,24 @@ end
 function _norm_tensor(t::AbstractTensorMap, p::Real, init::Number)
     if p == Inf
         acc = init
-        _foreachblock(t) do _, (b,)
-            acc = max(acc, oftype(init, maximum(abs, b; init)))
+        for c in blocksectors(t)
+            b = _blockview(t, c)
+            try
+                acc = max(acc, oftype(init, maximum(abs, b; init)))
+            finally
+                _release_blockview!(b)
+            end
         end
         return acc
     elseif p > 0 # finite positive p
         np = init
-        _foreachblock(t) do c, (b,)
-            np += oftype(init, dim(c) * norm(b, p)^p)
+        for c in blocksectors(t)
+            b = _blockview(t, c)
+            try
+                np += oftype(init, dim(c) * norm(b, p)^p)
+            finally
+                _release_blockview!(b)
+            end
         end
         return np^(inv(oftype(np, p)))
     else
@@ -361,8 +371,13 @@ function LinearAlgebra.tr(t::AbstractTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("Trace of a tensor only exist when domain == codomain"))
     s = zero(scalartype(t)) * zero(dimscalartype(sectortype(t)))
-    _foreachblock(t) do c, (b,)
-        s += dim(c) * tr(b)
+    for c in blocksectors(t)
+        b = _blockview(t, c)
+        try
+            s += dim(c) * tr(b)
+        finally
+            _release_blockview!(b)
+        end
     end
     return s
 end

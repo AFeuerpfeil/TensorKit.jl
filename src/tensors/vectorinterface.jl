@@ -116,8 +116,18 @@ function VectorInterface.inner(tx::AbstractTensorMap, ty::AbstractTensorMap)
     InnerProductStyle(tx) === EuclideanInnerProduct() || throw_invalid_innerproduct(:inner)
     T = VectorInterface.promote_inner(tx, ty)
     s = zero(T)
-    _foreachblock(tx, ty) do c, (bx, by)
-        s += convert(T, dim(c)) * inner(bx, by)
+    for c in blocksectors(tx)
+        bx = _blockview(tx, c)
+        try
+            by = _blockview(ty, c)
+            try
+                s += convert(T, dim(c)) * inner(bx, by)
+            finally
+                _release_blockview!(by)
+            end
+        finally
+            _release_blockview!(bx)
+        end
     end
     return s
 end
