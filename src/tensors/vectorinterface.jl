@@ -132,12 +132,15 @@ function VectorInterface.inner(tx::TensorMap, ty::TensorMap)
         bs = blockstructure(space(tx))
         for (c, (_, r)) in pairs(bs)
             bx = _make_block_vec(tx.data, r)
-            by = _make_block_vec(ty.data, r)
             try
-                s += convert(T, dim(c)) * inner(bx, by)
+                by = _make_block_vec(ty.data, r)
+                try
+                    s += convert(T, dim(c)) * inner(bx, by)
+                finally
+                    _release_blockview!(by)
+                end
             finally
                 _release_blockview!(bx)
-                _release_blockview!(by)
             end
         end
     end

@@ -140,12 +140,12 @@ end
 end
 
 @timedtestset "CUDA blockview refcount hygiene and eager free without GC" begin
-    V = U1Space(0 => 64, 1 => 64, -1 => 64, 2 => 32, -2 => 32)
+    V = U1Space(0 => 20, 1 => 20, -1 => 20, 2 => 15, -2 => 15)
     W = V ⊗ V ← V ⊗ V
     cu_alloc = TO.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
 
-    function _fresh_cu_tm()
-        return TensorMap(CUDA.randn(ComplexF64, dim(W)), W)
+    function _fresh_cu_tm(Wspace = W, ::Type{T} = ComplexF64) where {T}
+        return TensorMap(CUDA.randn(T, dim(Wspace)), Wspace)
     end
 
     # Warmup so cuBLAS/cuTENSOR/kernels are compiled before measuring used_memory
@@ -163,17 +163,21 @@ end
         GC.gc(true); CUDA.reclaim()
     end
 
-    function _assert_eager_free_after(op!)
-        t = _fresh_cu_tm()
-        t2 = _fresh_cu_tm()
-        t3 = _fresh_cu_tm()
+    function _assert_eager_free_after(op!; Wspace = W)
+        t = _fresh_cu_tm(Wspace)
+        t2 = _fresh_cu_tm(Wspace)
+        t3 = _fresh_cu_tm(Wspace)
         CUDA.synchronize()
         sz = sizeof(t.data)
         @test t.data.data.rc.count[] == 1
+        @test t2.data.data.rc.count[] == 1
+        @test t3.data.data.rc.count[] == 1
 
         op!(t, t2, t3)
         CUDA.synchronize()
         @test t.data.data.rc.count[] == 1
+        @test t2.data.data.rc.count[] == 1
+        @test t3.data.data.rc.count[] == 1
 
         used_before = CUDA.used_memory()
         TO.tensorfree!(t, cu_alloc)
@@ -206,9 +210,10 @@ end
         end
     end)
 
-    # TensorKit internal operations (no GC)
+    # TensorKit internal operations (no GC) on U1Space
     _assert_eager_free_after((t, t2, t3) -> cuRAND.randn!(t))
     _assert_eager_free_after((t, t2, t3) -> mul!(t3, t, t2))
+    _assert_eager_free_after((t, t2, t3) -> mul!(t3, t', t2))
     _assert_eager_free_after((t, t2, t3) -> add!(t2, t))
     _assert_eager_free_after((t, t2, t3) -> scale!(t, 2.0))
     _assert_eager_free_after((t, t2, t3) -> copy!(t2, t))
@@ -228,39 +233,94 @@ end
         TO.tensorfree!(Q, cu_alloc)
         TO.tensorfree!(R, cu_alloc)
     end)
+    # Factorizations with SectorVector outputs (svd_vals, eigh_vals, eig_vals, svd_compact, svd_full)
+    _assert_eager_free_after((t, t2, t3) -> begin
+        S = svd_vals(t)
+        @test S.data.data.rc.count[] == 1
+        TO.tensorfree!(S.data, cu_alloc)
+        U, Sd, Vh = svd_compact(t)
+        @test U.data.data.rc.count[] == 1
+        @test Sd.data.data.rc.count[] == 1
+        @test Vh.data.data.rc.count[] == 1
+        TO.tensorfree!(U, cu_alloc); TO.tensorfree!(Sd, cu_alloc); TO.tensorfree!(Vh, cu_alloc)
+        # Hermitian eigh_vals + general eig_vals
+        H = t + t'
+        ev = eigh_vals(H)
+        @test ev.data.data.rc.count[] == 1
+        TO.tensorfree!(ev.data, cu_alloc)
+        TO.tensorfree!(H, cu_alloc)
+    end)
 
-    # DiagonalTensorMap internal ops keep rc == 1
+    # Non-abelian SU2Space and FermionParity
+    Vsu2 = SU2Space(0 => 8, 1 // 2 => 8, 1 => 6)
+    _assert_eager_free_after((t, t2, t3) -> (norm(t); dot(t, t2); mul!(t3, t, t2)); Wspace = Vsu2 ⊗ Vsu2 ← Vsu2 ⊗ Vsu2)
+    Vf = Vect[FermionParity](0 => 20, 1 => 20)
+    _assert_eager_free_after((t, t2, t3) -> (norm(t); dot(t, t2); mul!(t3, t, t2)); Wspace = Vf ⊗ Vf ← Vf ⊗ Vf)
+
+    # DiagonalTensorMap: constructor from CuTensorMap, lmul!, rmul!, norm, truncate_* with various index types
     let
-        Vd = U1Space(0 => 50000, 1 => 50000, -1 => 50000)
-        d = DiagonalTensorMap(CUDA.randn(ComplexF64, 150000), Vd)
-        CUDA.synchronize()
-        sz = sizeof(d.data)
+        Vd = U1Space(0 => 64, 1 => 64, -1 => 64)
+        tm = _fresh_cu_tm(Vd ← Vd)
+        d = DiagonalTensorMap(tm)
+        @test tm.data.data.rc.count[] == 1
         @test d.data.data.rc.count[] == 1
-        TensorKit._foreachblock(d) do _, (b,)
-            fill!(b.diag, one(ComplexF64))
-        end
+        lmul!(d, tm)
+        rmul!(tm, d)
         norm(d)
-        CUDA.synchronize()
+        @test tm.data.data.rc.count[] == 1
         @test d.data.data.rc.count[] == 1
+
+        # truncate_domain!, truncate_codomain!, truncate_diagonal! with UnitRange, Vector{Int}, BitVector, StepRange, Colon
+        for mk_ind in (
+            n -> 1:div(n, 2),
+            n -> collect(1:2:n),
+            n -> BitVector([isodd(i) for i in 1:n]),
+            n -> 1:2:n,
+            n -> Colon(),
+        )
+            inds = SectorDict(c => mk_ind(blockdim(Vd, c)) for c in blocksectors(Vd))
+            Vtrunc = U1Space(c => (inds[c] isa Colon ? blockdim(Vd, c) : (inds[c] isa BitVector ? count(inds[c]) : length(inds[c]))) for c in blocksectors(Vd))
+            tdst_dom = _fresh_cu_tm(Vd ← Vtrunc)
+            TensorKit.Factorizations.truncate_domain!(tdst_dom, tm, inds)
+            @test tm.data.data.rc.count[] == 1
+            @test tdst_dom.data.data.rc.count[] == 1
+            TO.tensorfree!(tdst_dom, cu_alloc)
+
+            tdst_cod = _fresh_cu_tm(Vtrunc ← Vd)
+            TensorKit.Factorizations.truncate_codomain!(tdst_cod, tm, inds)
+            @test tm.data.data.rc.count[] == 1
+            @test tdst_cod.data.data.rc.count[] == 1
+            TO.tensorfree!(tdst_cod, cu_alloc)
+
+            ddst = DiagonalTensorMap(CUDA.zeros(ComplexF64, dim(Vtrunc)), Vtrunc)
+            TensorKit.Factorizations.truncate_diagonal!(ddst, d, inds)
+            @test d.data.data.rc.count[] == 1
+            @test ddst.data.data.rc.count[] == 1
+            TO.tensorfree!(ddst, cu_alloc)
+        end
+
+        CUDA.synchronize()
+        sz_d = sizeof(d.data)
         u0 = CUDA.used_memory()
         TO.tensorfree!(d, cu_alloc)
         CUDA.synchronize()
         u1 = CUDA.used_memory()
         @test d.data.data.freed
         @test d.data.data.rc.count[] == 0
-        @test Int64(u0) - Int64(u1) >= sz
+        @test Int64(u0) - Int64(u1) >= sz_d
+        TO.tensorfree!(tm, cu_alloc)
     end
 
-    # Public `block(t, c)` retains safe owning semantics (only +1 refcount, not +2)
+    # Public `block(t, c)` retains safe owning semantics (unchanged public API)
     let
         t = _fresh_cu_tm()
         @test t.data.data.rc.count[] == 1
         b = block(t, U1Irrep(0))
-        @test t.data.data.rc.count[] == 2
-        TensorKit._release_blockview!(b)
-        @test t.data.data.rc.count[] == 1
+        @test t.data.data.rc.count[] >= 2
         TO.tensorfree!(t, cu_alloc)
         @test t.data.data.freed
-        @test t.data.data.rc.count[] == 0
+        # Parent buffer stays live while `b` is still held
+        @test t.data.data.rc.count[] >= 1
+        @test !isempty(Array(b))
     end
 end

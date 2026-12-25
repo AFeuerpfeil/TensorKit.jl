@@ -27,7 +27,7 @@ end
     @boundscheck checkbounds(data, r)
     return GPUArrays.derive(T, data, (length(r),), first(r) - 1)
 end
-@inline function TensorKit._release_blockview!(b::AnyGPUArray)
+@inline function TensorKit._release_blockview!(b::AbstractGPUArray)
     GPUArrays.unsafe_free!(b)
     return nothing
 end

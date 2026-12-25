@@ -19,70 +19,54 @@ Base.isdone(iter::BlockIterator, state...) = Base.isdone(iter.structure, state..
 
 Release any short-lived derived GPU block view created inside TensorKit internal loops
 (decrementing the parent storage's `DataRef` refcount without freeing the parent).
-No-op on CPU arrays and non-derived views.
+No-op on CPU arrays and non-derived views (including `SubArray`).
 """
 @inline _release_blockview!(::Any) = nothing
-@inline _release_blockview!(b::Adjoint) = _release_blockview!(parent(b))
-@inline _release_blockview!(b::Transpose) = _release_blockview!(parent(b))
-@inline _release_blockview!(b::Diagonal) = _release_blockview!(b.diag)
+@inline _release_blockview!(b::LinearAlgebra.Adjoint) = _release_blockview!(parent(b))
+@inline _release_blockview!(b::LinearAlgebra.Transpose) = _release_blockview!(parent(b))
+@inline _release_blockview!(b::LinearAlgebra.Diagonal) = _release_blockview!(b.diag)
 
 # Internal helper: construct a block view into `data` with range `r` and matrix size `sz`.
 # On CPU this is identical to `reshape(view(data, r), sz)`.
-# GPU extensions specialize `_make_block_mat` to produce a single-derivation view
-# (avoiding the double `derive` of `reshape(view(...))`), which `_release_blockview!`
+# GPU extensions specialize `_make_block_mat` / `_make_block_vec` to produce a single-derivation
+# view (avoiding the double `derive` of `reshape(view(...))`), which `_release_blockview!`
 # cleanly decrements back to zero refcount delta on exit.
 @inline _make_block_mat(data::AbstractVector, r::UnitRange{Int}, sz::Dims{2}) =
     reshape(view(data, r), sz)
 @inline _make_block_vec(data::AbstractVector, r::UnitRange{Int}) = view(data, r)
 
 """
-    _blockview(t::AbstractTensorMap, c::Sector)
+    _blockview(t, c::Sector)
 
-Internal block accessor for short-lived loops. Returns the same matrix block as `block(t, c)`
-(single-derivation on GPU) and MUST be paired with `_release_blockview!(b)` in a `try/finally`
-(or accessed via `_foreachblock`) when `b` does not escape the caller.
+Internal block accessor for short-lived loops. Returns the same matrix/vector block as
+`block(t, c)` (single-derivation on GPU) and MUST be paired with `_release_blockview!(b)`
+in a `try/finally` (or accessed via `_foreachblock`) when `b` does not escape the caller.
 """
-@inline _blockview(t::AbstractTensorMap, c::Sector) = block(t, c)
-@inline _blockview(t::AdjointTensorMap, c::Sector) = adjoint(_blockview(parent(t), c))
-@inline function _blockview(t::TensorMap, c::Sector)
-    sectortype(t) === typeof(c) || throw(SectorMismatch())
-    bs = blockstructure(space(t))
-    found, token = gettoken(bs, c)
-    if found
-        (d₁, d₂), r = gettokenvalue(bs, token)
-        return _make_block_mat(t.data, r, (d₁, d₂))
-    else
-        d₁ = blockdim(codomain(t), c)
-        d₂ = blockdim(domain(t), c)
-        return _make_block_mat(t.data, 1:(d₁ * d₂), (d₁, d₂))
+@inline _blockview(t, c::Sector) = block(t, c)
+
+@inline _with_blockviews(f, c, acc::Tuple) = f(c, acc)
+@inline function _with_blockviews(f, c, acc::Tuple, t, rest...)
+    b = _blockview(t, c)
+    try
+        return _with_blockviews(f, c, (acc..., b), rest...)
+    finally
+        _release_blockview!(b)
     end
 end
-@inline function _blockview(d::DiagonalTensorMap, c::Sector)
-    sectortype(d) === typeof(c) || throw(SectorMismatch())
-    bs = diagonalblockstructure(space(d))
-    r = get(bs, c, 1:0)
-    return Diagonal(_make_block_vec(d.data, r))
-end
-
-@inline _release_blockviews!(bs::Tuple) = (foreach(_release_blockview!, bs); nothing)
 
 """
-    _foreachblock(f, ts::AbstractTensorMap...; scheduler = nothing)
+    _foreachblock(f, ts...; scheduler = nothing)
 
 Internal scoped block iterator for hot loops. Calls `f(c, bs)` for each coupled sector `c`
-with temporary block views `bs`, and releases any derived GPU block views in a `try/finally`
-as soon as `f` returns. Callers MUST NOT retain references to `bs` after `f` returns.
+with temporary block views `bs`, acquiring each view incrementally and releasing every
+acquired GPU block view in a `try/finally` as soon as `f` returns (or on error).
+Callers MUST NOT retain references to `bs` after `f` returns.
 """
 function _foreachblock(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
     tensors = (t, ts...)
     allsectors = union(map(blocksectors, tensors)...)
     for c in allsectors
-        bs = map(x -> _blockview(x, c), tensors)
-        try
-            f(c, bs)
-        finally
-            _release_blockviews!(bs)
-        end
+        _with_blockviews(f, c, (), t, ts...)
     end
     return nothing
 end

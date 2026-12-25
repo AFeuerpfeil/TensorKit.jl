@@ -408,26 +408,32 @@ end
                 (cB, (szB, rB)), stateB = nextB
                 if cA == cC && cB == cC
                     C = _make_block_mat(dataC, rC, szC)
-                    A = _make_block_mat(dataA, rA, szA)
-                    B = _make_block_mat(dataB, rB, szB)
                     try
-                        if adjA
-                            if adjB
-                                mul!(C, adjoint(A), adjoint(B), α, β)
-                            else
-                                mul!(C, adjoint(A), B, α, β)
+                        A = _make_block_mat(dataA, rA, szA)
+                        try
+                            B = _make_block_mat(dataB, rB, szB)
+                            try
+                                if adjA
+                                    if adjB
+                                        mul!(C, adjoint(A), adjoint(B), α, β)
+                                    else
+                                        mul!(C, adjoint(A), B, α, β)
+                                    end
+                                else
+                                    if adjB
+                                        mul!(C, A, adjoint(B), α, β)
+                                    else
+                                        mul!(C, A, B, α, β)
+                                    end
+                                end
+                            finally
+                                _release_blockview!(B)
                             end
-                        else
-                            if adjB
-                                mul!(C, A, adjoint(B), α, β)
-                            else
-                                mul!(C, A, B, α, β)
-                            end
+                        finally
+                            _release_blockview!(A)
                         end
                     finally
                         _release_blockview!(C)
-                        _release_blockview!(A)
-                        _release_blockview!(B)
                     end
                     nextA = iterate(iterA, stateA)
                     nextB = iterate(iterB, stateB)
@@ -486,14 +492,20 @@ function _generic_block_mul!(
                 cB, stateB = nextB
                 if cA == cC && cB == cC
                     C = _blockview(tC, cC)
-                    A = _blockview(tA, cA)
-                    B = _blockview(tB, cB)
                     try
-                        mul!(C, A, B, α, β)
+                        A = _blockview(tA, cA)
+                        try
+                            B = _blockview(tB, cB)
+                            try
+                                mul!(C, A, B, α, β)
+                            finally
+                                _release_blockview!(B)
+                            end
+                        finally
+                            _release_blockview!(A)
+                        end
                     finally
                         _release_blockview!(C)
-                        _release_blockview!(A)
-                        _release_blockview!(B)
                     end
                     nextA = iterate(iterA, stateA)
                     nextB = iterate(iterB, stateB)

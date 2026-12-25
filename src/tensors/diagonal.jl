@@ -163,12 +163,12 @@ function block(d::DiagonalTensorMap, s::Sector)
             offset += dim(dom, c)
         elseif c == s
             r = offset .+ (1:dim(dom, c))
-            return Diagonal(_make_block_vec(d.data, r))
+            return Diagonal(view(d.data, r))
         else # s not in sectors(t)
             break
         end
     end
-    return Diagonal(_make_block_vec(d.data, 1:0))
+    return Diagonal(view(d.data, 1:0))
 end
 
 blocks(t::DiagonalTensorMap) = BlockIterator(t, diagonalblockstructure(space(t)))
@@ -180,13 +180,20 @@ function Base.iterate(iter::BlockIterator{<:DiagonalTensorMap}, state...)
     next = iterate(iter.structure, state...)
     isnothing(next) && return next
     (c, r), newstate = next
-    return c => Diagonal(_make_block_vec(iter.t.data, r)), newstate
+    return c => Diagonal(view(iter.t.data, r)), newstate
 end
 
 function Base.getindex(iter::BlockIterator{<:DiagonalTensorMap}, c::Sector)
     sectortype(iter.t) === typeof(c) || throw(SectorMismatch())
     r = get(iter.structure, c, 1:0)
-    return Diagonal(_make_block_vec(iter.t.data, r))
+    return Diagonal(view(iter.t.data, r))
+end
+
+@inline function _blockview(d::DiagonalTensorMap, c::Sector)
+    sectortype(d) === typeof(c) || throw(SectorMismatch())
+    bs = diagonalblockstructure(space(d))
+    r = get(bs, c, 1:0)
+    return Diagonal(_make_block_vec(d.data, r))
 end
 
 # Indexing and getting and setting the data at the subblock level

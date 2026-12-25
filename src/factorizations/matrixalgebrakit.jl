@@ -66,17 +66,25 @@ for (f!, bf!) in ((:svd_compact!, :batched_svd_compact!), (:svd_full!, :batched_
             # no `return` inside `@timeit_debug`: it lowers to `try/finally`, and multiple
             # returns through the `finally` make inference add a spurious `Nothing`
             if !isempty(cs) && MAK.supports_ragged_batch(MAK.$f!, alg, driver, storagetype(t))
-                As = [_blockview(t, c) for c in cs]
-                Us = [_blockview(U, c) for c in cs]
-                Ss = [_blockview(S, c) for c in cs]
-                Vᴴs = [_blockview(Vᴴ, c) for c in cs]
+                As = Vector{Any}()
+                Us = Vector{Any}()
+                Ss = Vector{Any}()
+                Vᴴs = Vector{Any}()
                 try
-                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, (Us, Ss, Vᴴs), alg)
+                    As_t = [_blockview(t, c) for c in cs]
+                    append!(As, As_t)
+                    Us_t = [_blockview(U, c) for c in cs]
+                    append!(Us, Us_t)
+                    Ss_t = [_blockview(S, c) for c in cs]
+                    append!(Ss, Ss_t)
+                    Vᴴs_t = [_blockview(Vᴴ, c) for c in cs]
+                    append!(Vᴴs, Vᴴs_t)
+                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As_t, (Us_t, Ss_t, Vᴴs_t), alg)
                 finally
-                    foreach(_release_blockview!, As)
-                    foreach(_release_blockview!, Us)
-                    foreach(_release_blockview!, Ss)
                     foreach(_release_blockview!, Vᴴs)
+                    foreach(_release_blockview!, Ss)
+                    foreach(_release_blockview!, Us)
+                    foreach(_release_blockview!, As)
                 end
             else
                 _foreachblock(t, U, S, Vᴴ) do _, (tblock, Fblocks...)
@@ -124,13 +132,17 @@ for (f!, bf!) in ((:svd_vals!, :batched_svd_vals!),)
             driver = get(alg.kwargs, :driver, MAK.DefaultDriver())
             cs = blocksectors(t)
             if !isempty(cs) && MAK.supports_ragged_batch(MAK.$f!, alg, driver, storagetype(t))
-                As = [_blockview(t, c) for c in cs]
-                Ss = [_blockview(S, c) for c in cs]
+                As = Vector{Any}()
+                Ss = Vector{Any}()
                 try
-                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, Ss, alg)
+                    As_t = [_blockview(t, c) for c in cs]
+                    append!(As, As_t)
+                    Ss_t = [_blockview(S, c) for c in cs]
+                    append!(Ss, Ss_t)
+                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As_t, Ss_t, alg)
                 finally
-                    foreach(_release_blockview!, As)
                     foreach(_release_blockview!, Ss)
+                    foreach(_release_blockview!, As)
                 end
             else
                 _foreachblock(t, S) do _, (tblock, Sblock)
