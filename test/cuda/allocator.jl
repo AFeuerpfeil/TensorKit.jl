@@ -2,6 +2,7 @@ using CUDA, CUDA.cuRAND
 using Test, TestExtras
 using TensorKit
 using TensorKit: AdjointTensorMap, planartrace!
+using MatrixAlgebraKit: is_left_isometric
 using TensorOperations: TensorOperations as TO, @tensor
 
 struct CUDAInjectedAllocError <: Exception
