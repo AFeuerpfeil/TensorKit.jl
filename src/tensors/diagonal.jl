@@ -79,7 +79,12 @@ function DiagonalTensorMap(t::AbstractTensorMap{T, S, 1, 1}) where {T, S}
         try
             copy!(b.diag, v)
         finally
-            _release_blockview!(v)
+            if v isa SubArray
+                p = parent(v)
+                p !== bt && _release_blockview!(p)
+            else
+                _release_blockview!(v)
+            end
         end
     end
     return d

@@ -279,7 +279,7 @@ end
             n -> 1:2:n,
             n -> Colon(),
         )
-            inds = SectorDict(c => mk_ind(blockdim(Vd, c)) for c in blocksectors(Vd))
+            inds = TensorKit.SectorDict(c => mk_ind(blockdim(Vd, c)) for c in blocksectors(Vd))
             Vtrunc = U1Space(c => (inds[c] isa Colon ? blockdim(Vd, c) : (inds[c] isa BitVector ? count(inds[c]) : length(inds[c]))) for c in blocksectors(Vd))
             tdst_dom = _fresh_cu_tm(Vd ← Vtrunc)
             TensorKit.Factorizations.truncate_domain!(tdst_dom, tm, inds)

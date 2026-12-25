@@ -73,7 +73,12 @@ function truncate_domain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds
         try
             b .= v
         finally
-            _release_blockview!(v)
+            if v isa SubArray
+                p = parent(v)
+                p !== b′ && _release_blockview!(p)
+            else
+                _release_blockview!(v)
+            end
         end
     end
     return tdst
@@ -86,7 +91,12 @@ function truncate_codomain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, in
         try
             b .= v
         finally
-            _release_blockview!(v)
+            if v isa SubArray
+                p = parent(v)
+                p !== b′ && _release_blockview!(p)
+            else
+                _release_blockview!(v)
+            end
         end
     end
     return tdst
@@ -95,11 +105,17 @@ function truncate_diagonal!(Ddst::DiagonalTensorMap, Dsrc::DiagonalTensorMap, in
     _foreachblock(Ddst, Dsrc) do c, (b, b′)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        v = view(diagview(b′), ind)
+        bd = diagview(b′)
+        v = view(bd, ind)
         try
             diagview(b) .= v
         finally
-            _release_blockview!(v)
+            if v isa SubArray
+                p = parent(v)
+                p !== bd && _release_blockview!(p)
+            else
+                _release_blockview!(v)
+            end
         end
     end
     return Ddst
