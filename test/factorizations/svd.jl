@@ -1,7 +1,7 @@
 using Test, TestExtras
 using TensorKit
 using LinearAlgebra: LinearAlgebra
-using MatrixAlgebraKit: DefaultAlgorithm, defaulttol, diagview
+using MatrixAlgebraKit: MatrixAlgebraKit, DefaultAlgorithm, defaulttol, diagview
 
 spacelist = factorization_spacelist(fast_tests)
 
@@ -318,4 +318,81 @@ for V in spacelist
             end
         end
     end
+end
+
+struct _NonReleasableTestTensorMap{T, S <: IndexSpace, I <: Sector, M <: AbstractMatrix{T}} <: AbstractTensorMap{T, S, 1, 1}
+    V::TensorMapSpace{S, 1, 1}
+    blks::TensorKit.SectorDict{I, M}
+end
+TensorKit.space(t::_NonReleasableTestTensorMap) = t.V
+TensorKit.block(t::_NonReleasableTestTensorMap, c::Sector) = t.blks[c]
+TensorKit.blocksectors(t::_NonReleasableTestTensorMap) = keys(t.blks)
+
+@timedtestset "Truncation with mismatched sector supports and _blockview_releasable" begin
+    # Regression test: truncate_domain!, truncate_codomain!, truncate_diagonal! must iterate
+    # only `blocksectors(tdst)` (not union with `tsrc`), matching 944fb37e semantics.
+    A = randn(ComplexF64, U1Space(0 => 2, 1 => 3) ← U1Space(0 => 1))
+    atol_A = 100 * eps(norm(A))
+
+    N = @constinferred left_null(A; alg = :svd)
+    @test isisometric(N)
+    @test norm(N' * A) ≈ 0 atol = atol_A
+    @test rank(N) + rank(A) == dim(codomain(A))
+
+    N_notrunc = @constinferred left_null(A; alg = :svd, trunc = notrunc())
+    @test isisometric(N_notrunc)
+    @test norm(N_notrunc' * A) ≈ 0 atol = atol_A
+    @test space(N_notrunc) == (U1Space(0 => 2, 1 => 3) ← U1Space(0 => 1))
+    @test collect(blocksectors(N_notrunc)) == [U1Irrep(0)]
+
+    U, S, _ = svd_full(A)
+    N_direct, inds_l = MatrixAlgebraKit.truncate(left_null!, (U, S), notrunc())
+    @test isisometric(N_direct)
+    @test norm(N_direct' * A) ≈ 0 atol = atol_A
+    @test space(N_direct) == space(N_notrunc)
+    @test collect(keys(inds_l)) == [U1Irrep(0)]
+
+    B = randn(ComplexF64, U1Space(0 => 1) ← U1Space(0 => 2, 1 => 3))
+    atol_B = 100 * eps(norm(B))
+
+    Nᴴ = @constinferred right_null(B; alg = :svd)
+    @test isisometric(Nᴴ; side = :right)
+    @test norm(B * Nᴴ') ≈ 0 atol = atol_B
+    @test rank(Nᴴ) + rank(B) == dim(domain(B))
+
+    Nᴴ_notrunc = @constinferred right_null(B; alg = :svd, trunc = notrunc())
+    @test isisometric(Nᴴ_notrunc; side = :right)
+    @test norm(B * Nᴴ_notrunc') ≈ 0 atol = atol_B
+    @test space(Nᴴ_notrunc) == (U1Space(0 => 1) ← U1Space(0 => 2, 1 => 3))
+    @test collect(blocksectors(Nᴴ_notrunc)) == [U1Irrep(0)]
+
+    _, SB, Vᴴ = svd_full(B)
+    Nᴴ_direct, inds_r = MatrixAlgebraKit.truncate(right_null!, (SB, Vᴴ), notrunc())
+    @test isisometric(Nᴴ_direct; side = :right)
+    @test norm(B * Nᴴ_direct') ≈ 0 atol = atol_B
+    @test space(Nᴴ_direct) == space(Nᴴ_notrunc)
+    @test collect(keys(inds_r)) == [U1Irrep(0)]
+
+    # truncate_diagonal! when Dsrc has sectors absent from Ddst and inds
+    V1 = U1Space(0 => 2, 1 => 3)
+    V2 = U1Space(0 => 1)
+    Dsrc = DiagonalTensorMap(randn(ComplexF64, dim(V1)), V1)
+    Ddst = DiagonalTensorMap(zeros(ComplexF64, dim(V2)), V2)
+    inds_d = TensorKit.SectorDict(U1Irrep(0) => 2:2)
+    @test TensorKit.Factorizations.truncate_diagonal!(Ddst, Dsrc, inds_d) === Ddst
+    @test diagview(block(Ddst, U1Irrep(0))) == diagview(block(Dsrc, U1Irrep(0)))[2:2]
+
+    # _blockview_releasable trait checks (constant-folded)
+    @test (@constinferred TensorKit._blockview_releasable(A)) === true
+    @test (@constinferred TensorKit._blockview_releasable(A')) === true
+    @test (@constinferred TensorKit._blockview_releasable(Dsrc)) === true
+    sv = svd_vals(A)
+    @test (@constinferred TensorKit._blockview_releasable(sv)) === true
+    custom = _NonReleasableTestTensorMap(
+        V2 ← V2, TensorKit.SectorDict(U1Irrep(0) => ones(ComplexF64, 1, 1))
+    )
+    @test (@constinferred TensorKit._blockview_releasable(custom)) === false
+    @test (@constinferred TensorKit._blockview_releasable(custom')) === false
+    @test norm(custom) ≈ 1.0
+    @test tr(custom) ≈ 1.0
 end

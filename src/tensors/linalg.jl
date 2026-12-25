@@ -285,7 +285,7 @@ function _norm_tensor(t::AbstractTensorMap, p::Real, init::Number)
             try
                 acc = max(acc, oftype(init, maximum(abs, b; init)))
             finally
-                _release_blockview!(b)
+                _blockview_releasable(t) && _release_blockview!(b)
             end
         end
         return acc
@@ -296,7 +296,7 @@ function _norm_tensor(t::AbstractTensorMap, p::Real, init::Number)
             try
                 np += oftype(init, dim(c) * norm(b, p)^p)
             finally
-                _release_blockview!(b)
+                _blockview_releasable(t) && _release_blockview!(b)
             end
         end
         return np^(inv(oftype(np, p)))
@@ -376,7 +376,7 @@ function LinearAlgebra.tr(t::AbstractTensorMap)
         try
             s += dim(c) * tr(b)
         finally
-            _release_blockview!(b)
+            _blockview_releasable(t) && _release_blockview!(b)
         end
     end
     return s
@@ -524,13 +524,13 @@ function _generic_block_mul!(
                             try
                                 mul!(C, A, B, α, β)
                             finally
-                                _release_blockview!(B)
+                                _blockview_releasable(tB) && _release_blockview!(B)
                             end
                         finally
-                            _release_blockview!(A)
+                            _blockview_releasable(tA) && _release_blockview!(A)
                         end
                     finally
-                        _release_blockview!(C)
+                        _blockview_releasable(tC) && _release_blockview!(C)
                     end
                     nextA = iterate(iterA, stateA)
                     nextB = iterate(iterB, stateB)
@@ -545,7 +545,7 @@ function _generic_block_mul!(
                         try
                             rmul!(C, β)
                         finally
-                            _release_blockview!(C)
+                            _blockview_releasable(tC) && _release_blockview!(C)
                         end
                     end
                     nextC = iterate(iterC, stateC)
@@ -556,7 +556,7 @@ function _generic_block_mul!(
                     try
                         rmul!(C, β)
                     finally
-                        _release_blockview!(C)
+                        _blockview_releasable(tC) && _release_blockview!(C)
                     end
                 end
                 nextC = iterate(iterC, stateC)

@@ -8,7 +8,8 @@ export copy_oftype, factorisation_scalartype, one!, truncspace
 using ..TensorKit
 using ..TensorKit: AdjointTensorMap, DictGradedSpace, SectorDict, SectorVector,
     TupleGradedSpace,
-    blocktype, foreachblock, _foreachblock, _blockview, _release_blockview!, one!,
+    blocktype, foreachblock, _foreachblock, _blockview, _blockview_releasable,
+    _release_blockview!, one!,
     similar_diagonal, similarstoragetype
 using ..TensorKit: GLOBAL_TIMER
 using TimerOutputs: @timeit_debug
@@ -75,7 +76,7 @@ function _all_blocks(f, t::AbstractTensorMap; kwargs...)
         ok = try
             f(b; kwargs...)
         finally
-            _release_blockview!(b)
+            _blockview_releasable(t) && _release_blockview!(b)
         end
         ok || return false
     end

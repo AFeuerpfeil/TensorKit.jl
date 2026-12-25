@@ -70,6 +70,7 @@ storagetype(::Type{SectorVector{T, I, A}}) where {T, I, A} = A
 blocksectors(v::SectorVector) = keys(v)
 blocks(v::SectorVector) = pairs(v)
 block(v::SectorVector{T, I, A}, c::I) where {T, I, A} = Base.getindex(v, c)
+@inline _blockview_releasable(::SectorVector) = true
 @inline _blockview(v::SectorVector, c::Sector) = _make_block_vec(v.data, v.structure[c])
 
 # VectorInterface and LinearAlgebra interface

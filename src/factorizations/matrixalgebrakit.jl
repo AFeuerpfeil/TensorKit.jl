@@ -81,10 +81,10 @@ for (f!, bf!) in ((:svd_compact!, :batched_svd_compact!), (:svd_full!, :batched_
                     append!(Vᴴs, Vᴴs_t)
                     @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As_t, (Us_t, Ss_t, Vᴴs_t), alg)
                 finally
-                    foreach(_release_blockview!, Vᴴs)
-                    foreach(_release_blockview!, Ss)
-                    foreach(_release_blockview!, Us)
-                    foreach(_release_blockview!, As)
+                    _blockview_releasable(Vᴴ) && foreach(_release_blockview!, Vᴴs)
+                    _blockview_releasable(S) && foreach(_release_blockview!, Ss)
+                    _blockview_releasable(U) && foreach(_release_blockview!, Us)
+                    _blockview_releasable(t) && foreach(_release_blockview!, As)
                 end
             else
                 _foreachblock(t, U, S, Vᴴ) do _, (tblock, Fblocks...)
@@ -141,8 +141,8 @@ for (f!, bf!) in ((:svd_vals!, :batched_svd_vals!),)
                     append!(Ss, Ss_t)
                     @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As_t, Ss_t, alg)
                 finally
-                    foreach(_release_blockview!, Ss)
-                    foreach(_release_blockview!, As)
+                    _blockview_releasable(S) && foreach(_release_blockview!, Ss)
+                    _blockview_releasable(t) && foreach(_release_blockview!, As)
                 end
             else
                 _foreachblock(t, S) do _, (tblock, Sblock)

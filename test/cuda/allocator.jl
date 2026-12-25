@@ -5,6 +5,14 @@ using TensorKit: AdjointTensorMap, planartrace!
 using MatrixAlgebraKit: is_left_isometric
 using TensorOperations: TensorOperations as TO, @tensor
 
+struct _CUDANonReleasableTensorMap{T, S <: IndexSpace, I <: Sector, M <: AbstractMatrix{T}} <: AbstractTensorMap{T, S, 1, 1}
+    V::TensorMapSpace{S, 1, 1}
+    blks::TensorKit.SectorDict{I, M}
+end
+TensorKit.space(t::_CUDANonReleasableTensorMap) = t.V
+TensorKit.block(t::_CUDANonReleasableTensorMap, c::Sector) = t.blks[c]
+TensorKit.blocksectors(t::_CUDANonReleasableTensorMap) = keys(t.blks)
+
 struct CUDAInjectedAllocError <: Exception
     n::Int
 end
@@ -310,6 +318,91 @@ end
         @test d.data.data.rc.count[] == 0
         @test Int64(u0) - Int64(u1) >= sz_d
         TO.tensorfree!(tm, cu_alloc)
+    end
+
+    # Mismatched sector supports on GPU: left_null / right_null (notrunc) & truncate_diagonal! subset
+    let
+        A = _fresh_cu_tm(U1Space(0 => 2, 1 => 3) ← U1Space(0 => 1))
+        N = left_null(A; alg = :svd)
+        @test isisometric(N)
+        @test norm(N' * A) ≈ 0 atol = 100 * eps(norm(A))
+        @test A.data.data.rc.count[] == 1
+        @test N.data.data.rc.count[] == 1
+        TO.tensorfree!(N, cu_alloc)
+
+        N_nt = left_null(A; alg = :svd, trunc = notrunc())
+        @test isisometric(N_nt)
+        @test norm(N_nt' * A) ≈ 0 atol = 100 * eps(norm(A))
+        @test collect(blocksectors(N_nt)) == [U1Irrep(0)]
+        @test A.data.data.rc.count[] == 1
+        @test N_nt.data.data.rc.count[] == 1
+        TO.tensorfree!(N_nt, cu_alloc)
+        TO.tensorfree!(A, cu_alloc)
+
+        B = _fresh_cu_tm(U1Space(0 => 1) ← U1Space(0 => 2, 1 => 3))
+        Nᴴ = right_null(B; alg = :svd)
+        @test isisometric(Nᴴ; side = :right)
+        @test norm(B * Nᴴ') ≈ 0 atol = 100 * eps(norm(B))
+        @test B.data.data.rc.count[] == 1
+        @test Nᴴ.data.data.rc.count[] == 1
+        TO.tensorfree!(Nᴴ, cu_alloc)
+
+        Nᴴ_nt = right_null(B; alg = :svd, trunc = notrunc())
+        @test isisometric(Nᴴ_nt; side = :right)
+        @test norm(B * Nᴴ_nt') ≈ 0 atol = 100 * eps(norm(B))
+        @test collect(blocksectors(Nᴴ_nt)) == [U1Irrep(0)]
+        @test B.data.data.rc.count[] == 1
+        @test Nᴴ_nt.data.data.rc.count[] == 1
+        TO.tensorfree!(Nᴴ_nt, cu_alloc)
+        TO.tensorfree!(B, cu_alloc)
+
+        V1 = U1Space(0 => 4, 1 => 3)
+        V2 = U1Space(0 => 2)
+        Dsrc = DiagonalTensorMap(CUDA.randn(ComplexF64, dim(V1)), V1)
+        Ddst = DiagonalTensorMap(CUDA.zeros(ComplexF64, dim(V2)), V2)
+        inds_d = TensorKit.SectorDict(U1Irrep(0) => 1:2)
+        TensorKit.Factorizations.truncate_diagonal!(Ddst, Dsrc, inds_d)
+        @test Dsrc.data.data.rc.count[] == 1
+        @test Ddst.data.data.rc.count[] == 1
+        TO.tensorfree!(Ddst, cu_alloc)
+        TO.tensorfree!(Dsrc, cu_alloc)
+    end
+
+    # Custom non-releasable AbstractTensorMap holding owned CuMatrix blocks:
+    # internal loops must NOT release owned GPU storage via the generic _blockview fallback.
+    let
+        Vc = U1Space(0 => 4, 1 => 3)
+        b0 = CUDA.randn(ComplexF64, 4, 4)
+        b1 = CUDA.randn(ComplexF64, 3, 3)
+        w = _CUDANonReleasableTensorMap(
+            Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => b0, U1Irrep(1) => b1)
+        )
+        @test TensorKit._blockview_releasable(w) === false
+        @test TensorKit._blockview_releasable(w') === false
+        @test b0.data.rc.count[] == 1
+        @test b1.data.rc.count[] == 1
+
+        TensorKit._foreachblock(w) do _, (b,)
+            @test b === b0 || b === b1
+        end
+        TensorKit._foreachblock(w, w) do _, (ba, bb)
+            @test ba === bb
+        end
+        @test isfinite(norm(w))
+        @test isfinite(abs(tr(w)))
+        @test isfinite(abs(inner(w, w)))
+        @test isfinite(norm(w'))
+        @test !b0.data.freed && b0.data.rc.count[] == 1
+        @test !b1.data.freed && b1.data.rc.count[] == 1
+
+        tdst = _fresh_cu_tm(Vc ← U1Space(0 => 2))
+        TensorKit.Factorizations.truncate_domain!(tdst, w, TensorKit.SectorDict(U1Irrep(0) => 1:2))
+        @test !b0.data.freed && b0.data.rc.count[] == 1
+        @test !b1.data.freed && b1.data.rc.count[] == 1
+        @test tdst.data.data.rc.count[] == 1
+        TO.tensorfree!(tdst, cu_alloc)
+        CUDA.unsafe_free!(b0)
+        CUDA.unsafe_free!(b1)
     end
 
     # Public `block(t, c)` retains safe owning semantics (unchanged public API)

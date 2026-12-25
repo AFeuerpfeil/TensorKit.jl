@@ -99,7 +99,7 @@ function LinearAlgebra.isposdef(t::CuTensorMap)
                 break
             end
         finally
-            TensorKit._release_blockview!(b)
+            TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(b)
         end
     end
     return ok

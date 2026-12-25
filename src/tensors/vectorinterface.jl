@@ -123,10 +123,10 @@ function VectorInterface.inner(tx::AbstractTensorMap, ty::AbstractTensorMap)
             try
                 s += convert(T, dim(c)) * inner(bx, by)
             finally
-                _release_blockview!(by)
+                _blockview_releasable(ty) && _release_blockview!(by)
             end
         finally
-            _release_blockview!(bx)
+            _blockview_releasable(tx) && _release_blockview!(bx)
         end
     end
     return s

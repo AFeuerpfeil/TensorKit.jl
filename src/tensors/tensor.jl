@@ -494,6 +494,8 @@ function Base.getindex(iter::BlockIterator{<:TensorMap}, c::Sector)
     end
 end
 
+@inline _blockview_releasable(::TensorMap) = true
+
 @inline function _blockview(t::TensorMap, c::Sector)
     sectortype(t) === typeof(c) || throw(SectorMismatch())
     bs = blockstructure(space(t))

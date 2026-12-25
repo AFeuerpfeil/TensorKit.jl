@@ -82,7 +82,7 @@ function DiagonalTensorMap(t::AbstractTensorMap{T, S, 1, 1}) where {T, S}
             if v isa SubArray
                 p = parent(v)
                 p !== bt && _release_blockview!(p)
-            else
+            elseif v !== bt
                 _release_blockview!(v)
             end
         end
@@ -193,6 +193,8 @@ function Base.getindex(iter::BlockIterator{<:DiagonalTensorMap}, c::Sector)
     r = get(iter.structure, c, 1:0)
     return Diagonal(view(iter.t.data, r))
 end
+
+@inline _blockview_releasable(::DiagonalTensorMap) = true
 
 @inline function _blockview(d::DiagonalTensorMap, c::Sector)
     sectortype(d) === typeof(c) || throw(SectorMismatch())

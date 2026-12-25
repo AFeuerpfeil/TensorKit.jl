@@ -66,56 +66,86 @@ function truncate_space(V::DictGradedSpace{I}, inds) where {I <: Sector}
 end
 
 function truncate_domain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds)
-    _foreachblock(tdst, tsrc) do c, (b, b′)
+    for c in blocksectors(tdst)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        v = view(b′, :, ind)
+        b = _blockview(tdst, c)
         try
-            b .= v
-        finally
-            if v isa SubArray
-                p = parent(v)
-                p !== b′ && _release_blockview!(p)
-            else
-                _release_blockview!(v)
+            b′ = _blockview(tsrc, c)
+            try
+                v = view(b′, :, ind)
+                try
+                    b .= v
+                finally
+                    if v isa SubArray
+                        p = parent(v)
+                        p !== b′ && _release_blockview!(p)
+                    elseif v !== b′
+                        _release_blockview!(v)
+                    end
+                end
+            finally
+                _blockview_releasable(tsrc) && _release_blockview!(b′)
             end
+        finally
+            _blockview_releasable(tdst) && _release_blockview!(b)
         end
     end
     return tdst
 end
 function truncate_codomain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds)
-    _foreachblock(tdst, tsrc) do c, (b, b′)
+    for c in blocksectors(tdst)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        v = view(b′, ind, :)
+        b = _blockview(tdst, c)
         try
-            b .= v
-        finally
-            if v isa SubArray
-                p = parent(v)
-                p !== b′ && _release_blockview!(p)
-            else
-                _release_blockview!(v)
+            b′ = _blockview(tsrc, c)
+            try
+                v = view(b′, ind, :)
+                try
+                    b .= v
+                finally
+                    if v isa SubArray
+                        p = parent(v)
+                        p !== b′ && _release_blockview!(p)
+                    elseif v !== b′
+                        _release_blockview!(v)
+                    end
+                end
+            finally
+                _blockview_releasable(tsrc) && _release_blockview!(b′)
             end
+        finally
+            _blockview_releasable(tdst) && _release_blockview!(b)
         end
     end
     return tdst
 end
 function truncate_diagonal!(Ddst::DiagonalTensorMap, Dsrc::DiagonalTensorMap, inds)
-    _foreachblock(Ddst, Dsrc) do c, (b, b′)
+    for c in blocksectors(Ddst)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        bd = diagview(b′)
-        v = view(bd, ind)
+        b = _blockview(Ddst, c)
         try
-            diagview(b) .= v
-        finally
-            if v isa SubArray
-                p = parent(v)
-                p !== bd && _release_blockview!(p)
-            else
-                _release_blockview!(v)
+            b′ = _blockview(Dsrc, c)
+            try
+                bd = diagview(b′)
+                v = view(bd, ind)
+                try
+                    diagview(b) .= v
+                finally
+                    if v isa SubArray
+                        p = parent(v)
+                        p !== bd && _release_blockview!(p)
+                    elseif v !== bd
+                        _release_blockview!(v)
+                    end
+                end
+            finally
+                _blockview_releasable(Dsrc) && _release_blockview!(b′)
             end
+        finally
+            _blockview_releasable(Ddst) && _release_blockview!(b)
         end
     end
     return Ddst

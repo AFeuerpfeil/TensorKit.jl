@@ -36,11 +36,29 @@ No-op on CPU arrays and non-derived views (including `SubArray`).
 @inline _make_block_vec(data::AbstractVector, r::UnitRange{Int}) = view(data, r)
 
 """
+    _blockview_releasable(t) -> Bool
+
+Internal trait indicating whether `_blockview(t, c)` returns a short-lived derived view
+that internal loops may safely release via `_release_blockview!`. Defaults to `false` so
+the generic fallback `_blockview(t, c) = block(t, c)` never releases storage owned by
+downstream `AbstractTensorMap` subtypes. Specialized to `true` for `TensorMap`,
+`DiagonalTensorMap`, `SectorVector`, and `AdjointTensorMap` wrapping a releasable parent.
+"""
+@inline _blockview_releasable(::Any) = false
+
+"""
     _blockview(t, c::Sector)
 
 Internal block accessor for short-lived loops. Returns the same matrix/vector block as
-`block(t, c)` (single-derivation on GPU) and MUST be paired with `_release_blockview!(b)`
-in a `try/finally` (or accessed via `_foreachblock`) when `b` does not escape the caller.
+`block(t, c)` (single-derivation on GPU) and, when `_blockview_releasable(t)` is `true`,
+MUST be paired with `_release_blockview!(b)` in a `try/finally` (or accessed via
+`_foreachblock`) when `b` does not escape the caller.
+
+The generic fallback `_blockview(t, c) = block(t, c)` assumes `block` returns a derived
+view or a fresh array and keeps `_blockview_releasable(t) == false` so internal loops do
+not release it; downstream types whose `block` returns owned GPU storage (or that want
+eager GPU refcount release in internal loops) must overload `_blockview`,
+`_blockview_releasable`, and (if needed) `_release_blockview!`.
 """
 @inline _blockview(t, c::Sector) = block(t, c)
 
@@ -50,7 +68,7 @@ in a `try/finally` (or accessed via `_foreachblock`) when `b` does not escape th
     try
         return _with_blockviews(f, c, (acc..., b), rest...)
     finally
-        _release_blockview!(b)
+        _blockview_releasable(t) && _release_blockview!(b)
     end
 end
 
@@ -59,7 +77,7 @@ end
 
 Internal scoped block iterator for hot loops. Calls `f(c, bs)` for each coupled sector `c`
 with temporary block views `bs`, acquiring each view incrementally and releasing every
-acquired GPU block view in a `try/finally` as soon as `f` returns (or on error).
+acquired releasable GPU block view in a `try/finally` as soon as `f` returns (or on error).
 Callers MUST NOT retain references to `bs` after `f` returns.
 """
 function _foreachblock(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
@@ -76,7 +94,7 @@ function _foreachblock(f, t; scheduler = nothing)
         try
             f(c, (b,))
         finally
-            _release_blockview!(b)
+            _blockview_releasable(t) && _release_blockview!(b)
         end
     end
     return nothing

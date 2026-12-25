@@ -28,6 +28,7 @@ storagetype(::Type{AdjointTensorMap{T, S, N₁, N₂, TT}}) where {T, S, N₁, N
 #----------------------
 block(t::AdjointTensorMap, s::Sector) = block(parent(t), s)'
 
+@inline _blockview_releasable(t::AdjointTensorMap) = _blockview_releasable(parent(t))
 @inline _blockview(t::AdjointTensorMap, c::Sector) = adjoint(_blockview(parent(t), c))
 
 blocks(t::AdjointTensorMap) = BlockIterator(t, blocks(parent(t)))
