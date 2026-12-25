@@ -229,7 +229,17 @@ function LinearAlgebra.adjoint!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap
     space(tdst) == adjoint(space(tsrc)) ||
         throw(SpaceMismatch("$(space(tdst)) ≠ adjoint($(space(tsrc)))"))
     _foreachblock(tdst, tsrc) do _, (bdst, bsrc)
-        adjoint!(StridedView(bdst), StridedView(bsrc))
+        sdst = StridedView(bdst)
+        try
+            ssrc = StridedView(bsrc)
+            try
+                adjoint!(sdst, ssrc)
+            finally
+                parent(ssrc) === bsrc || _release_blockview!(parent(ssrc))
+            end
+        finally
+            parent(sdst) === bdst || _release_blockview!(parent(sdst))
+        end
     end
     return tdst
 end
