@@ -8,7 +8,7 @@ function VectorInterface.zerovector(t::AbstractTensorMap, ::Type{S}) where {S <:
     return zerovector!(similar(t, S))
 end
 function VectorInterface.zerovector!(t::AbstractTensorMap)
-    for (c, b) in blocks(t)
+    _foreachblock(t) do _, (b,)
         zerovector!(b)
     end
     return t
@@ -26,7 +26,7 @@ function VectorInterface.scale(t::AbstractTensorMap, α::Number)
     return scale!(zerovector(t, T), t, α)
 end
 function VectorInterface.scale!(t::AbstractTensorMap, α::Number)
-    for (c, b) in blocks(t)
+    _foreachblock(t) do _, (b,)
         scale!(b, α)
     end
     return t
@@ -42,7 +42,7 @@ function VectorInterface.scale!!(t::AbstractTensorMap, α::Number)
 end
 function VectorInterface.scale!(ty::AbstractTensorMap, tx::AbstractTensorMap, α::Number)
     space(ty) == space(tx) || throw(SpaceMismatch(lazy"$(space(ty)) ≠ $(space(tx))"))
-    for ((cy, by), (cx, bx)) in zip(blocks(ty), blocks(tx))
+    _foreachblock(ty, tx) do _, (by, bx)
         scale!(by, bx, α)
     end
     return ty
@@ -85,7 +85,7 @@ function VectorInterface.add!(
         ty::AbstractTensorMap, tx::AbstractTensorMap, α::Number, β::Number
     )
     space(ty) == space(tx) || throw(SpaceMismatch(lazy"$(space(ty)) ≠ $(space(tx))"))
-    for ((cy, by), (cx, bx)) in zip(blocks(ty), blocks(tx))
+    _foreachblock(ty, tx) do _, (by, bx)
         add!(by, bx, α, β)
     end
     return ty
@@ -116,8 +116,8 @@ function VectorInterface.inner(tx::AbstractTensorMap, ty::AbstractTensorMap)
     InnerProductStyle(tx) === EuclideanInnerProduct() || throw_invalid_innerproduct(:inner)
     T = VectorInterface.promote_inner(tx, ty)
     s = zero(T)
-    for ((cx, bx), (cy, by)) in zip(blocks(tx), blocks(ty))
-        s += convert(T, dim(cx)) * inner(bx, by)
+    _foreachblock(tx, ty) do c, (bx, by)
+        s += convert(T, dim(c)) * inner(bx, by)
     end
     return s
 end
@@ -129,10 +129,16 @@ function VectorInterface.inner(tx::TensorMap, ty::TensorMap)
     else
         T = VectorInterface.promote_inner(tx, ty)
         s = zero(T)
-        for c in blocksectors(tx)
-            bx = parent(block(tx, c)) # matrix structure (reshape) does not matter
-            by = parent(block(ty, c)) # but does lead to slower path in inner
-            s += convert(T, dim(c)) * inner(bx, by)
+        bs = blockstructure(space(tx))
+        for (c, (_, r)) in pairs(bs)
+            bx = _make_block_vec(tx.data, r)
+            by = _make_block_vec(ty.data, r)
+            try
+                s += convert(T, dim(c)) * inner(bx, by)
+            finally
+                _release_blockview!(bx)
+                _release_blockview!(by)
+            end
         end
     end
     return s

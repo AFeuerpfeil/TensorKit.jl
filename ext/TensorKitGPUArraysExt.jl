@@ -19,6 +19,19 @@ using TensorKit: UniqueTreeTransformer, GenericTreeTransformer, TraceTransformer
 using TensorKit: SubblockIterator
 import TensorKit: randisometry, rand, randn, fill_braidingsubblock!, add_transform_kernel!, trace_transform_kernel!
 
+@inline function TensorKit._make_block_mat(data::AnyGPUVector{T}, r::UnitRange{Int}, sz::Dims{2}) where {T}
+    @boundscheck checkbounds(data, r)
+    return GPUArrays.derive(T, data, sz, first(r) - 1)
+end
+@inline function TensorKit._make_block_vec(data::AnyGPUVector{T}, r::UnitRange{Int}) where {T}
+    @boundscheck checkbounds(data, r)
+    return GPUArrays.derive(T, data, (length(r),), first(r) - 1)
+end
+@inline function TensorKit._release_blockview!(b::AnyGPUArray)
+    GPUArrays.unsafe_free!(b)
+    return nothing
+end
+
 function TensorKit.fill_braidingsubblock!(data::TD, val) where {T, TD <: Union{<:AnyGPUMatrix{T}, <:StridedViews.StridedView{T, 4, <:AnyGPUArray{T}}}}
     @kernel function fill_subblock_kernel!(subblock, val)
         idx = @index(Global, Cartesian)
@@ -671,7 +684,7 @@ function _device_norm2(t::Union{GPUTensorMap, GPUDiagonalTensorMap})
     FusionStyle(sectortype(t)) isa UniqueFusion && return TensorKit._nrm2!(out, t.data)
     fill!(out, zero(eltype(out)))
     nb = similar(out)
-    for (c, b) in blocks(t)
+    TensorKit._foreachblock(t) do c, (b,)
         out .+= dim(c) .* abs2.(TensorKit._nrm2!(nb, b))
     end
     return out .= sqrt.(out)

@@ -76,7 +76,7 @@ for randfun in (:curand, :curandn)
         end
 
         function $randfun!(rng::Random.AbstractRNG, t::CuTensorMap)
-            for (_, b) in blocks(t)
+            TensorKit._foreachblock(t) do _, (b,)
                 $randfun!(rng, b)
             end
             return t
@@ -88,13 +88,21 @@ function LinearAlgebra.isposdef(t::CuTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("`isposdef` requires domain and codomain to be the same"))
     InnerProductStyle(spacetype(t)) === EuclideanInnerProduct() || return false
-    for (c, b) in blocks(t)
-        # do our own hermitian check
-        isherm = MatrixAlgebraKit.ishermitian(b)
-        isherm || return false
-        isposdef(Hermitian(b)) || return false
+    ok = true
+    for c in blocksectors(t)
+        b = TensorKit._blockview(t, c)
+        try
+            # do our own hermitian check
+            isherm = MatrixAlgebraKit.ishermitian(b)
+            if !isherm || !isposdef(Hermitian(b))
+                ok = false
+                break
+            end
+        finally
+            TensorKit._release_blockview!(b)
+        end
     end
-    return true
+    return ok
 end
 
 function Base.promote_rule(
@@ -117,7 +125,7 @@ function TensorKit.exp!(t::CuTensorMap)
     domain(t) == codomain(t) ||
         error("Exponential of a tensor only exist when domain == codomain.")
     !MatrixAlgebraKit.ishermitian(t) && throw(ArgumentError("`exp!` is currently only supported on hermitian CUDA tensors"))
-    for (c, b) in blocks(t)
+    TensorKit._foreachblock(t) do _, (b,)
         copy!(b, parent(Base.exp(Hermitian(b))))
     end
     return t
@@ -132,8 +140,8 @@ for f in (:sqrt, :log, :asin, :acos, :acosh, :atanh, :acoth)
         !MatrixAlgebraKit.ishermitian(t) && throw(ArgumentError("`$($sf)` is currently only supported on hermitian CUDA tensors"))
         T = complex(float(scalartype(t)))
         tf = similar(t, T)
-        for (c, b) in blocks(t)
-            copy!(block(tf, c), parent($f(Hermitian(b))))
+        TensorKit._foreachblock(tf, t) do _, (bf, b)
+            copy!(bf, parent($f(Hermitian(b))))
         end
         return tf
     end

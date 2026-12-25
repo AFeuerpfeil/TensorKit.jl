@@ -40,7 +40,7 @@ for f! in (
     @eval function MAK.$f!(t::AbstractTensorMap, F, alg::AbstractAlgorithm)
         $(f! in (:eig_full!, :eigh_full!) && :(LinearAlgebra.checksquare(t)))
         @timeit_debug GLOBAL_TIMER $(string(f!)) begin
-            foreachblock(t, F...) do _, (tblock, Fblocks...)
+            _foreachblock(t, F...) do _, (tblock, Fblocks...)
                 @timeit_debug GLOBAL_TIMER "dense: MatrixAlgebraKit" begin
                     Fblocks′ = $f!(tblock, Fblocks, alg)
                     # deal with the case where the output is not in-place
@@ -66,11 +66,20 @@ for (f!, bf!) in ((:svd_compact!, :batched_svd_compact!), (:svd_full!, :batched_
             # no `return` inside `@timeit_debug`: it lowers to `try/finally`, and multiple
             # returns through the `finally` make inference add a spurious `Nothing`
             if !isempty(cs) && MAK.supports_ragged_batch(MAK.$f!, alg, driver, storagetype(t))
-                As = [block(t, c) for c in cs]
-                Fs = ([block(U, c) for c in cs], [block(S, c) for c in cs], [block(Vᴴ, c) for c in cs])
-                @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, Fs, alg)
+                As = [_blockview(t, c) for c in cs]
+                Us = [_blockview(U, c) for c in cs]
+                Ss = [_blockview(S, c) for c in cs]
+                Vᴴs = [_blockview(Vᴴ, c) for c in cs]
+                try
+                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, (Us, Ss, Vᴴs), alg)
+                finally
+                    foreach(_release_blockview!, As)
+                    foreach(_release_blockview!, Us)
+                    foreach(_release_blockview!, Ss)
+                    foreach(_release_blockview!, Vᴴs)
+                end
             else
-                foreachblock(t, U, S, Vᴴ) do _, (tblock, Fblocks...)
+                _foreachblock(t, U, S, Vᴴ) do _, (tblock, Fblocks...)
                     @timeit_debug GLOBAL_TIMER "dense: MatrixAlgebraKit" begin
                         Fblocks′ = $f!(tblock, Fblocks, alg)
                         # deal with the case where the output is not in-place
@@ -95,7 +104,7 @@ for f! in (
     @eval function MAK.$f!(t::AbstractTensorMap, N, alg::AbstractAlgorithm)
         $(f! in (:eig_vals!, :eigh_vals!, :project_hermitian!, :project_antihermitian!, :exponential!) && :(LinearAlgebra.checksquare(t)))
         @timeit_debug GLOBAL_TIMER $(string(f!)) begin
-            foreachblock(t, N) do _, (tblock, Nblock)
+            _foreachblock(t, N) do _, (tblock, Nblock)
                 @timeit_debug GLOBAL_TIMER "dense: MatrixAlgebraKit" begin
                     Nblock′ = $f!(tblock, Nblock, alg)
                     # deal with the case where the output is not the same as the input
@@ -115,10 +124,16 @@ for (f!, bf!) in ((:svd_vals!, :batched_svd_vals!),)
             driver = get(alg.kwargs, :driver, MAK.DefaultDriver())
             cs = blocksectors(t)
             if !isempty(cs) && MAK.supports_ragged_batch(MAK.$f!, alg, driver, storagetype(t))
-                As, Ss = last.(blocks(t)), last.(blocks(S))
-                @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, Ss, alg)
+                As = [_blockview(t, c) for c in cs]
+                Ss = [_blockview(S, c) for c in cs]
+                try
+                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, Ss, alg)
+                finally
+                    foreach(_release_blockview!, As)
+                    foreach(_release_blockview!, Ss)
+                end
             else
-                foreachblock(t, S) do _, (tblock, Sblock)
+                _foreachblock(t, S) do _, (tblock, Sblock)
                     @timeit_debug GLOBAL_TIMER "dense: MatrixAlgebraKit" begin
                         Sblock′ = $f!(tblock, Sblock, alg)
                         # deal with the case where the output is not the same as the input
@@ -136,7 +151,7 @@ end
 function MAK.exponential!((τ, t)::Tuple{E, T}, N, alg::AbstractAlgorithm) where {E <: Number, T <: AbstractTensorMap}
     LinearAlgebra.checksquare(t)
     @timeit_debug GLOBAL_TIMER "exponential!" begin
-        foreachblock(t, N) do _, (tblock, Nblock)
+        _foreachblock(t, N) do _, (tblock, Nblock)
             @timeit_debug GLOBAL_TIMER "dense: MatrixAlgebraKit" begin
                 Nblock′ = exponential!((τ, tblock), Nblock, alg)
                 # deal with the case where the output is not the same as the input

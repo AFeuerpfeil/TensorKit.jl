@@ -65,7 +65,7 @@ end
 function one!(t::AbstractTensorMap)
     domain(t) == codomain(t) ||
         throw(SectorMismatch("no identity if domain and codomain are different"))
-    for (c, b) in blocks(t)
+    _foreachblock(t) do _, (b,)
         one!(b)
     end
     return t
@@ -110,7 +110,7 @@ See also [`unitary`](@ref) when `InnerProductStyle(cod) === EuclideanInnerProduc
 function isomorphism!(t::AbstractTensorMap)
     domain(t) ≅ codomain(t) ||
         throw(SpaceMismatch(lazy"domain and codomain are not isomorphic: $(space(t))"))
-    for (_, b) in blocks(t)
+    _foreachblock(t) do _, (b,)
         one!(b)
     end
     return t
@@ -159,7 +159,7 @@ function isometry!(t::AbstractTensorMap)
         throw_invalid_innerproduct(:isometry)
     domain(t) ≾ codomain(t) ||
         throw(SpaceMismatch(lazy"domain and codomain are not isometrically embeddable: $(space(t))"))
-    for (_, b) in blocks(t)
+    _foreachblock(t) do _, (b,)
         one!(b)
     end
     return t
@@ -203,7 +203,7 @@ LinearAlgebra.isdiag(t::AbstractTensorMap) = all(LinearAlgebra.isdiag ∘ last, 
 # Copy, adjoint and fill:
 function Base.copy!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap)
     space(tdst) == space(tsrc) || throw(SpaceMismatch("$(space(tdst)) ≠ $(space(tsrc))"))
-    for ((c, bdst), (_, bsrc)) in zip(blocks(tdst), blocks(tsrc))
+    _foreachblock(tdst, tsrc) do _, (bdst, bsrc)
         copy!(bdst, bsrc)
     end
     return tdst
@@ -214,7 +214,7 @@ function Base.copy!(tdst::TensorMap, tsrc::TensorMap)
     return tdst
 end
 function Base.fill!(t::AbstractTensorMap, value::Number)
-    for (c, b) in blocks(t)
+    _foreachblock(t) do _, (b,)
         fill!(b, value)
     end
     return t
@@ -228,8 +228,8 @@ function LinearAlgebra.adjoint!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap
         throw_invalid_innerproduct(:adjoint!)
     space(tdst) == adjoint(space(tsrc)) ||
         throw(SpaceMismatch("$(space(tdst)) ≠ adjoint($(space(tsrc)))"))
-    for c in blocksectors(tdst)
-        adjoint!(StridedView(block(tdst, c)), StridedView(block(tsrc, c)))
+    _foreachblock(tdst, tsrc) do _, (bdst, bsrc)
+        adjoint!(StridedView(bdst), StridedView(bsrc))
     end
     return tdst
 end
@@ -265,7 +265,25 @@ LinearAlgebra.dot(t1::AbstractTensorMap, t2::AbstractTensorMap) = inner(t1, t2)
 function LinearAlgebra.norm(t::AbstractTensorMap, p::Real = 2)
     InnerProductStyle(t) === EuclideanInnerProduct() || throw_invalid_innerproduct(:norm)
     init = float(zero(real(scalartype(t))))
-    return _norm(blocks(t), p, init)
+    return _norm_tensor(t, p, init)
+end
+function _norm_tensor(t::AbstractTensorMap, p::Real, init::Number)
+    if p == Inf
+        acc = init
+        _foreachblock(t) do _, (b,)
+            acc = max(acc, oftype(init, maximum(abs, b; init)))
+        end
+        return acc
+    elseif p > 0 # finite positive p
+        np = init
+        _foreachblock(t) do c, (b,)
+            np += oftype(init, dim(c) * norm(b, p)^p)
+        end
+        return np^(inv(oftype(np, p)))
+    else
+        msg = "Norm with non-positive p is not defined for `AbstractTensorMap`"
+        throw(ArgumentError(msg))
+    end
 end
 function _norm(blockiter, p::Real, init::Number)
     if p == Inf
@@ -290,7 +308,7 @@ function LinearAlgebra.norm(t::TensorMap, p::Real = 2)
     if FusionStyle(sectortype(t)) isa UniqueFusion
         return p == Inf ? maximum(abs, t.data; init) : norm(t.data, p)
     else
-        return _norm(blocks(t), p, init)
+        return _norm_tensor(t, p, init)
     end
 end
 
@@ -333,7 +351,7 @@ function LinearAlgebra.tr(t::AbstractTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("Trace of a tensor only exist when domain == codomain"))
     s = zero(scalartype(t)) * zero(dimscalartype(sectortype(t)))
-    for (c, b) in blocks(t)
+    _foreachblock(t) do c, (b,)
         s += dim(c) * tr(b)
     end
     return s
@@ -389,21 +407,27 @@ end
                 (cA, (szA, rA)), stateA = nextA
                 (cB, (szB, rB)), stateB = nextB
                 if cA == cC && cB == cC
-                    C = reshape(view(dataC, rC), szC)
-                    A = reshape(view(dataA, rA), szA)
-                    B = reshape(view(dataB, rB), szB)
-                    if adjA
-                        if adjB
-                            mul!(C, adjoint(A), adjoint(B), α, β)
+                    C = _make_block_mat(dataC, rC, szC)
+                    A = _make_block_mat(dataA, rA, szA)
+                    B = _make_block_mat(dataB, rB, szB)
+                    try
+                        if adjA
+                            if adjB
+                                mul!(C, adjoint(A), adjoint(B), α, β)
+                            else
+                                mul!(C, adjoint(A), B, α, β)
+                            end
                         else
-                            mul!(C, adjoint(A), B, α, β)
+                            if adjB
+                                mul!(C, A, adjoint(B), α, β)
+                            else
+                                mul!(C, A, B, α, β)
+                            end
                         end
-                    else
-                        if adjB
-                            mul!(C, A, adjoint(B), α, β)
-                        else
-                            mul!(C, A, B, α, β)
-                        end
+                    finally
+                        _release_blockview!(C)
+                        _release_blockview!(A)
+                        _release_blockview!(B)
                     end
                     nextA = iterate(iterA, stateA)
                     nextB = iterate(iterB, stateB)
@@ -413,20 +437,28 @@ end
                 elseif cB < cC
                     nextB = iterate(iterB, stateB)
                 else
-                    C = reshape(view(dataC, rC), szC)
+                    C = _make_block_mat(dataC, rC, szC)
+                    try
+                        if iszero(β)
+                            fill!(C, zero(TC))
+                        elseif β != one(TC)
+                            rmul!(C, β)
+                        end
+                    finally
+                        _release_blockview!(C)
+                    end
+                    nextC = iterate(iterC, stateC)
+                end
+            else
+                C = _make_block_mat(dataC, rC, szC)
+                try
                     if iszero(β)
                         fill!(C, zero(TC))
                     elseif β != one(TC)
                         rmul!(C, β)
                     end
-                    nextC = iterate(iterC, stateC)
-                end
-            else
-                C = reshape(view(dataC, rC), szC)
-                if iszero(β)
-                    fill!(C, zero(TC))
-                elseif β != one(TC)
-                    rmul!(C, β)
+                finally
+                    _release_blockview!(C)
                 end
                 nextC = iterate(iterC, stateC)
             end
@@ -441,19 +473,28 @@ function _generic_block_mul!(
     α, β = _blasscalar(α), _blasscalar(β)
 
     @timeit_debug GLOBAL_TIMER "dense: matmul" begin
-        iterC = blocks(tC)
-        iterA = blocks(tA)
-        iterB = blocks(tB)
+        iterC = blocksectors(tC)
+        iterA = blocksectors(tA)
+        iterB = blocksectors(tB)
         nextA = iterate(iterA)
         nextB = iterate(iterB)
         nextC = iterate(iterC)
         while !isnothing(nextC)
-            (cC, C), stateC = nextC
+            cC, stateC = nextC
             if !isnothing(nextA) && !isnothing(nextB)
-                (cA, A), stateA = nextA
-                (cB, B), stateB = nextB
+                cA, stateA = nextA
+                cB, stateB = nextB
                 if cA == cC && cB == cC
-                    mul!(C, A, B, α, β)
+                    C = _blockview(tC, cC)
+                    A = _blockview(tA, cA)
+                    B = _blockview(tB, cB)
+                    try
+                        mul!(C, A, B, α, β)
+                    finally
+                        _release_blockview!(C)
+                        _release_blockview!(A)
+                        _release_blockview!(B)
+                    end
                     nextA = iterate(iterA, stateA)
                     nextB = iterate(iterB, stateB)
                     nextC = iterate(iterC, stateC)
@@ -463,13 +504,23 @@ function _generic_block_mul!(
                     nextB = iterate(iterB, stateB)
                 else
                     if β != one(β)
-                        rmul!(C, β)
+                        C = _blockview(tC, cC)
+                        try
+                            rmul!(C, β)
+                        finally
+                            _release_blockview!(C)
+                        end
                     end
                     nextC = iterate(iterC, stateC)
                 end
             else
                 if β != one(β)
-                    rmul!(C, β)
+                    C = _blockview(tC, cC)
+                    try
+                        rmul!(C, β)
+                    finally
+                        _release_blockview!(C)
+                    end
                 end
                 nextC = iterate(iterC, stateC)
             end

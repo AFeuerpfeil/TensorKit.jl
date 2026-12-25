@@ -66,28 +66,41 @@ function truncate_space(V::DictGradedSpace{I}, inds) where {I <: Sector}
 end
 
 function truncate_domain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds)
-    for (c, b) in blocks(tdst)
+    _foreachblock(tdst, tsrc) do c, (b, b′)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        b′ = block(tsrc, c)
-        b .= view(b′, :, ind)
+        v = view(b′, :, ind)
+        try
+            b .= v
+        finally
+            _release_blockview!(v)
+        end
     end
     return tdst
 end
 function truncate_codomain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds)
-    for (c, b) in blocks(tdst)
+    _foreachblock(tdst, tsrc) do c, (b, b′)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        b′ = block(tsrc, c)
-        b .= view(b′, ind, :)
+        v = view(b′, ind, :)
+        try
+            b .= v
+        finally
+            _release_blockview!(v)
+        end
     end
     return tdst
 end
 function truncate_diagonal!(Ddst::DiagonalTensorMap, Dsrc::DiagonalTensorMap, inds)
-    for (c, b) in blocks(Ddst)
+    _foreachblock(Ddst, Dsrc) do c, (b, b′)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        diagview(b) .= view(diagview(block(Dsrc, c)), ind)
+        v = view(diagview(b′), ind)
+        try
+            diagview(b) .= v
+        finally
+            _release_blockview!(v)
+        end
     end
     return Ddst
 end

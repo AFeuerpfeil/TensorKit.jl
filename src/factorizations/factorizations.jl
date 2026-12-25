@@ -8,7 +8,7 @@ export copy_oftype, factorisation_scalartype, one!, truncspace
 using ..TensorKit
 using ..TensorKit: AdjointTensorMap, DictGradedSpace, SectorDict, SectorVector,
     TupleGradedSpace,
-    blocktype, foreachblock, one!,
+    blocktype, foreachblock, _foreachblock, _blockview, _release_blockview!, one!,
     similar_diagonal, similarstoragetype
 using ..TensorKit: GLOBAL_TIMER
 using TimerOutputs: @timeit_debug
@@ -69,15 +69,28 @@ function _blockmap(f; kwargs...)
     end
 end
 
+function _all_blocks(f, t::AbstractTensorMap; kwargs...)
+    for c in blocksectors(t)
+        b = _blockview(t, c)
+        ok = try
+            f(b; kwargs...)
+        finally
+            _release_blockview!(b)
+        end
+        ok || return false
+    end
+    return true
+end
+
 function MAK.ishermitian(t::AbstractTensorMap; kwargs...)
     return InnerProductStyle(t) === EuclideanInnerProduct() &&
         domain(t) == codomain(t) &&
-        all(_blockmap(MAK.ishermitian; kwargs...), blocks(t))
+        _all_blocks(MAK.ishermitian, t; kwargs...)
 end
 function MAK.isantihermitian(t::AbstractTensorMap; kwargs...)
     return InnerProductStyle(t) === EuclideanInnerProduct() &&
         domain(t) == codomain(t) &&
-        all(_blockmap(MAK.isantihermitian; kwargs...), blocks(t))
+        _all_blocks(MAK.isantihermitian, t; kwargs...)
 end
 LinearAlgebra.ishermitian(t::AbstractTensorMap) = MAK.ishermitian(t)
 
@@ -95,17 +108,17 @@ function LinearAlgebra.isposdef!(t::AbstractTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("`isposdef` requires domain and codomain to be the same"))
     InnerProductStyle(spacetype(t)) === EuclideanInnerProduct() || return false
-    return all(_blockmap(isposdef!), blocks(t))
+    return _all_blocks(isposdef!, t)
 end
 
 # TODO: tolerances are per-block, not global or weighted - does that matter?
 function MAK.is_left_isometric(t::AbstractTensorMap; kwargs...)
     domain(t) ≾ codomain(t) || return false
-    return all(_blockmap(MAK.is_left_isometric; kwargs...), blocks(t))
+    return _all_blocks(MAK.is_left_isometric, t; kwargs...)
 end
 function MAK.is_right_isometric(t::AbstractTensorMap; kwargs...)
     domain(t) ≿ codomain(t) || return false
-    return all(_blockmap(MAK.is_right_isometric; kwargs...), blocks(t))
+    return _all_blocks(MAK.is_right_isometric, t; kwargs...)
 end
 
 end

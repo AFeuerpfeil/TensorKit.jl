@@ -73,10 +73,14 @@ function DiagonalTensorMap(t::AbstractTensorMap{T, S, 1, 1}) where {T, S}
         throw(SpaceMismatch("DiagonalTensorMap requires equal domain and codomain"))
     A = storagetype(t)
     d = DiagonalTensorMap{T, S, A}(undef, space(t, 1))
-    for (c, b) in blocks(d)
-        bt = block(t, c)
+    _foreachblock(d, t) do _, (b, bt)
         # TODO: rewrite in terms of `diagview` from MatrixAlgebraKit.jl
-        copy!(b.diag, view(bt, LinearAlgebra.diagind(bt)))
+        v = view(bt, LinearAlgebra.diagind(bt))
+        try
+            copy!(b.diag, v)
+        finally
+            _release_blockview!(v)
+        end
     end
     return d
 end
@@ -112,8 +116,8 @@ Base.copy(d::DiagonalTensorMap) = typeof(d)(copy(d.data), d.domain)
 
 function Base.copy!(t::AbstractTensorMap, d::DiagonalTensorMap)
     space(t) == space(d) || throw(SpaceMismatch())
-    for (c, b) in blocks(d)
-        copy!(block(t, c), b)
+    _foreachblock(t, d) do _, (bt, bd)
+        copy!(bt, bd)
     end
     return t
 end
@@ -159,12 +163,12 @@ function block(d::DiagonalTensorMap, s::Sector)
             offset += dim(dom, c)
         elseif c == s
             r = offset .+ (1:dim(dom, c))
-            return Diagonal(view(d.data, r))
+            return Diagonal(_make_block_vec(d.data, r))
         else # s not in sectors(t)
             break
         end
     end
-    return Diagonal(view(d.data, 1:0))
+    return Diagonal(_make_block_vec(d.data, 1:0))
 end
 
 blocks(t::DiagonalTensorMap) = BlockIterator(t, diagonalblockstructure(space(t)))
@@ -176,13 +180,13 @@ function Base.iterate(iter::BlockIterator{<:DiagonalTensorMap}, state...)
     next = iterate(iter.structure, state...)
     isnothing(next) && return next
     (c, r), newstate = next
-    return c => Diagonal(view(iter.t.data, r)), newstate
+    return c => Diagonal(_make_block_vec(iter.t.data, r)), newstate
 end
 
 function Base.getindex(iter::BlockIterator{<:DiagonalTensorMap}, c::Sector)
     sectortype(iter.t) === typeof(c) || throw(SectorMismatch())
     r = get(iter.structure, c, 1:0)
-    return Diagonal(view(iter.t.data, r))
+    return Diagonal(_make_block_vec(iter.t.data, r))
 end
 
 # Indexing and getting and setting the data at the subblock level
@@ -357,7 +361,7 @@ end
 
 function LinearAlgebra.lmul!(D::DiagonalTensorMap, t::AbstractTensorMap)
     domain(D) == codomain(t) || throw(SpaceMismatch())
-    foreachblock(D, t) do c, bs
+    _foreachblock(D, t) do c, bs
         return lmul!(bs...)
     end
     return t
@@ -365,7 +369,7 @@ end
 
 function LinearAlgebra.rmul!(t::AbstractTensorMap, D::DiagonalTensorMap)
     codomain(D) == domain(t) || throw(SpaceMismatch())
-    foreachblock(t, D) do c, bs
+    _foreachblock(t, D) do c, bs
         return rmul!(bs...)
     end
     return t
@@ -396,7 +400,7 @@ function LinearAlgebra.norm(t::DiagonalTensorMap, p::Real = 2)
     InnerProductStyle(t) === EuclideanInnerProduct() || throw_invalid_innerproduct(:norm)
     init = float(zero(real(scalartype(t))))
     p == Inf && return maximum(abs, t.data; init)
-    return _norm(blocks(t), p, init)
+    return _norm_tensor(t, p, init)
 end
 
 # matrix functions

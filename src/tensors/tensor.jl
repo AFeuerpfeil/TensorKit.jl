@@ -418,7 +418,7 @@ for randf in (:rand, :randn, :randexp, :randisometry)
         end
 
         function $randfun!(rng::Random.AbstractRNG, t::AbstractTensorMap)
-            for (_, b) in blocks(t)
+            _foreachblock(t) do _, (b,)
                 $randfun!(rng, b)
             end
             return t
@@ -475,7 +475,7 @@ function Base.iterate(iter::BlockIterator{<:TensorMap}, state...)
     next = iterate(pairs(iter.structure), state...)
     isnothing(next) && return next
     (c, (sz, r)), newstate = next
-    return c => reshape(view(iter.t.data, r), sz), newstate
+    return c => _make_block_mat(iter.t.data, r, sz), newstate
 end
 
 function Base.getindex(iter::BlockIterator{<:TensorMap}, c::Sector)
@@ -483,14 +483,14 @@ function Base.getindex(iter::BlockIterator{<:TensorMap}, c::Sector)
     found, token = gettoken(iter.structure, c)
     if found
         (d₁, d₂), r = gettokenvalue(iter.structure, token)
-        return reshape(view(iter.t.data, r), (d₁, d₂))
+        return _make_block_mat(iter.t.data, r, (d₁, d₂))
     else
         # if c is not a key, at least one of the two dimensions will be zero:
         # it then does not matter where exactly we construct a view in `t.data`,
         # as it will have length zero anyway
         d₁ = blockdim(codomain(iter.t), c)
         d₂ = blockdim(domain(iter.t), c)
-        return reshape(view(iter.t.data, 1:(d₁ * d₂)), (d₁, d₂))
+        return _make_block_mat(iter.t.data, 1:(d₁ * d₂), (d₁, d₂))
     end
 end
 
