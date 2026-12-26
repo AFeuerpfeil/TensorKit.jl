@@ -85,8 +85,20 @@ MemoizationKit.@cached unrelated_cache(x) = [x]
         @test all(isempty(cache) for (_, cache) in MemoizationKit.cache_info(TensorKit))
         @test TensorKit.cache_bytes() == 0
         @test TensorKit.cache_bytes(; weights_only = true) == 0
+        @test TensorKit.cache_bytes(; device_only = true) == 0
         @test TensorKit.empty_caches!() === nothing
         @test TensorKit.empty_caches!(; weights_only = true) === nothing
+        @test TensorKit.empty_caches!(; device_only = true) === nothing
+        @test_throws ArgumentError TensorKit.empty_caches!(; weights_only = true, device_only = true)
+        @test_throws ArgumentError TensorKit.cache_bytes(; weights_only = true, device_only = true)
+        @test TensorKit.DEVICE_TREE_CACHE_MAX_BYTES[] == 512 * 1024 * 1024
+        for f in (
+                TensorKit.device_treebraider, TensorKit.device_treetransposer,
+                TensorKit.device_treetracer, TensorKit.device_treetwister,
+            )
+            @test MemoizationKit.default_cache_settings(f) ===
+                (; measure = "bytes", maxsize = TensorKit.DEVICE_TREE_CACHE_MAX_BYTES[])
+        end
         @test unrelated_cache(1) === retained
     finally
         MemoizationKit.empty_caches!(unrelated_cache)

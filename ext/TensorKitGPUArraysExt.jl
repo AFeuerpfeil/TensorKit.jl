@@ -333,6 +333,22 @@ struct DeviceTraceTransformer{VB <: AbstractVector{<:TraceTransformerBlock}, VO 
     npartials::Int
 end
 
+const DeviceTreeTransformer = Union{
+    DeviceUniqueTreeTransformer, DeviceGenericTreeTransformer, DeviceTraceTransformer,
+}
+
+_device_bytes(t::DeviceUniqueTreeTransformer) = sizeof(t.blocks) + sizeof(t.work_offsets)
+_device_bytes(t::DeviceGenericTreeTransformer) =
+    _device_bytes(t.unique_blocks) + sizeof(t.blocks) + sizeof(t.work_offsets) +
+    sizeof(t.coeffs) + sizeof(t.structs_dst) + sizeof(t.structs_src)
+_device_bytes(t::DeviceTraceTransformer) =
+    sizeof(t.blocks) + sizeof(t.work_offsets) + sizeof(t.coeffs) +
+    sizeof(t.structs_dst) + sizeof(t.sources) + sizeof(t.partial_offsets)
+
+# Count device buffer bytes plus the host wrapper struct so empty transformers remain bounded
+# under byte-measured caches (`Base.summarysize` does not traverse GPU device allocations).
+TensorKit.MemoizationKit.cachesize(t::DeviceTreeTransformer) = sizeof(t) + _device_bytes(t)
+
 # traces with fewer entries are not split, larger ones are split into at most `√ntraced` chunks,
 # such that no thread in either stage sums more than `max(256, √ntraced)` entries
 const MIN_TRACE_CHUNKSIZE = 256

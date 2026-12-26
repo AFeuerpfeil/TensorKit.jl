@@ -387,6 +387,15 @@ function device_treetwister end
 @doc (@doc device_treebraider) device_treetracer
 @doc (@doc device_treebraider) device_treetwister
 
+const _DEVICE_TREE_CACHE_FUNCTIONS = (
+    device_treebraider, device_treetransposer, device_treetracer, device_treetwister,
+)
+
+for f in _DEVICE_TREE_CACHE_FUNCTIONS
+    @eval MemoizationKit.default_cache_settings(::typeof($f)) =
+        (; measure = "bytes", maxsize = DEVICE_TREE_CACHE_MAX_BYTES[])
+end
+
 # Keep TensorKit's profiling categories for the phases instrumented by MemoizationKit.
 const TensorKitCachedFunction = Union{
     typeof(fusiontreebraid), typeof(fusiontreetranspose),
