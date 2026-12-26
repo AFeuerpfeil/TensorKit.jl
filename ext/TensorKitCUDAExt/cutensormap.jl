@@ -120,6 +120,32 @@ end
 TensorKit.promote_storage_rule(::Type{<:CuArray{T, N}}, ::Type{<:CuArray{T, N}}) where {T, N} =
     CuArray{T, N, CUDA.default_memory}
 
+@inline TensorKit._has_releasable_storage(::CuVector) = true
+
+@inline function TensorKit._release_owned_storage!(d::CuVector)
+    # Mirror `KrylovKitCUDAExt._free_owned_cuarray!`: free only when `d` is live,
+    # non-empty, starts at offset 0, spans its full backing allocation, and is the sole
+    # owner (`rc == 1`). Never frees derived/offset views (e.g. `StridedBasis` columns,
+    # `CUDABufferAllocator` slices) or aliased buffers.
+    # Relies on CUDACore/GPUArrays internals (`d.offset`, `d.maxsize`, `d.data.freed`,
+    # `d.data.rc.count`).
+    if !d.data.freed && sizeof(d) > 0 && d.offset == 0 &&
+            sizeof(d) == d.maxsize && d.data.rc.count[] == 1
+        _safe_unsafe_free!(d)
+    end
+    return nothing
+end
+
+@inline function TensorKit._release_derived_storage!(d::CuVector)
+    # Release only derived views sharing a backing `DataRef` (e.g. `StridedBasis` column
+    # views); never free an independently owned full-span vector (`rc == 1`).
+    if !d.data.freed && sizeof(d) > 0 &&
+            (d.offset != 0 || sizeof(d) < d.maxsize || d.data.rc.count[] > 1)
+        _safe_unsafe_free!(d)
+    end
+    return nothing
+end
+
 # CuTensorMap exponentation:
 function TensorKit.exp!(t::CuTensorMap)
     domain(t) == codomain(t) ||

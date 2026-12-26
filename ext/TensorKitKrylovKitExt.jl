@@ -1,8 +1,8 @@
 module TensorKitKrylovKitExt
 
 using TensorKit
-using TensorKit: TensorMap, IndexSpace, HomSpace, InnerProductStyle, EuclideanInnerProduct,
-    FusionStyle, UniqueFusion, sectortype, space, blockstructure, dim
+using TensorKit: TensorMap, AdjointTensorMap, IndexSpace, HomSpace, InnerProductStyle,
+    EuclideanInnerProduct, FusionStyle, UniqueFusion, sectortype, space, blockstructure, dim
 using KrylovKit: KrylovKit
 
 # ==============================================================================
@@ -54,10 +54,12 @@ end
 # pluggable-basis traits) is a clean no-op.
 #
 # Ownership / lifetime invariant (R-MEM10):
-#   NEVER call `CUDA.unsafe_free!` (or any manual storage deallocator) on a
-#   `TensorMap` wrapping a `StridedBasis` column! On GPU, `wrapflat` wraps an
-#   offset `CuVector` view derived from the parent `StridedBasis` matrix; freeing
-#   it would free the shared backing buffer for the entire Krylov basis.
+#   Callers must NEVER manually call `CUDA.unsafe_free!` or `tensorfree!` on a
+#   `TensorMap` wrapping a `StridedBasis` column! On GPU, `wrapflat` wraps an offset
+#   `CuVector` view derived from the parent `StridedBasis` matrix. `KrylovKit.release!`
+#   guards against derived/shared views (`offset == 0`, full span, `rc == 1`), while
+#   KrylovKit's internal `_release_colview!` hook drops only cached column-view handles
+#   inside `_release_basis_storage!` before freeing `b.data`.
 #
 # Only `TensorMap` with `InnerProductStyle(t) === EuclideanInnerProduct()` opts
 # in. `BlockTensorMap`, `SparseBlockTensorMap`, `AdjointTensorMap`,
@@ -152,5 +154,45 @@ function KrylovKit.flatalloc(proto::TensorMap{T}, maxdim::Int) where {T}
 end
 
 end # @static if isdefined(KrylovKit, :flatstorage) && isdefined(KrylovKit, :StridedBasisSpec)
+
+# ==============================================================================
+# KrylovKit eager memory-release hooks for TensorMap
+# ==============================================================================
+#
+# Guarded independently on `isdefined(KrylovKit, :release!)` and
+# `isdefined(KrylovKit, :_release_colview!)` so loading against older KrylovKit
+# 0.10.x (prior to eager-release hooks) remains a clean no-op.
+#
+# - `release!(t::TensorMap)` delegates to `TensorKit._release_owned_storage!(t.data)`
+#   (zero-cost no-op on CPU; on CUDA frees only live, non-empty, offset-0, full-span,
+#   `rc == 1` vectors). Derived/aliased views are never freed.
+# - `_release_colview!(t::TensorMap)` delegates to `TensorKit._release_derived_storage!(t.data)`
+#   (zero-cost no-op on CPU; on CUDA drops only derived column-view `DataRef` handles
+#   inside `StridedBasis` teardown, never an independently owned `rc == 1` vector).
+# - `AdjointTensorMap` is a lazy non-owning wrapper around `parent(t)` (`similar` /
+#   `zerovector` / `scale` / `add` on an `AdjointTensorMap` allocate a fresh `TensorMap`),
+#   so both hooks are explicit no-ops to avoid freeing an aliased caller parent if a
+#   linear operator returns `v'`.
+
+@static if isdefined(KrylovKit, :release!)
+    @inline function KrylovKit.release!(t::TensorMap)
+        TensorKit._release_owned_storage!(t.data)
+        return nothing
+    end
+    @inline KrylovKit.release!(::AdjointTensorMap) = nothing
+end
+
+@static if isdefined(KrylovKit, :_release_colview!)
+    @inline function KrylovKit._release_colview!(t::TensorMap)
+        TensorKit._release_derived_storage!(t.data)
+        return nothing
+    end
+    @inline KrylovKit._release_colview!(::AdjointTensorMap) = nothing
+end
+
+@static if isdefined(KrylovKit, :_releases_storage)
+    @inline KrylovKit._releases_storage(t::TensorMap) = TensorKit._has_releasable_storage(t.data)
+    @inline KrylovKit._releases_storage(::AdjointTensorMap) = false
+end
 
 end # module TensorKitKrylovKitExt

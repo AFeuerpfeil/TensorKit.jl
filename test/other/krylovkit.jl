@@ -289,4 +289,47 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
             end
         end
     end
+
+    @testset "KrylovKit release! and _release_colview! no-op on CPU" begin
+        function _alloc_release(x)
+            KrylovKit.release!(x)
+            return @allocated KrylovKit.release!(x)
+        end
+        function _alloc_release_colview(x)
+            KrylovKit._release_colview!(x)
+            return @allocated KrylovKit._release_colview!(x)
+        end
+
+        for (name, W) in [
+            ("Trivial", V_triv ⊗ V_triv ← V_triv ⊗ V_triv),
+            ("U1Irrep", V_u1 ⊗ V_u1 ← V_u1 ⊗ V_u1),
+        ]
+            @testset "$name" begin
+                t = randn(rng, ComplexF64, W)
+                orig = copy(t.data)
+                @test KrylovKit.release!(t) === nothing
+                @test KrylovKit._release_colview!(t) === nothing
+                @test KrylovKit._releases_storage(t) === false
+                @test t.data == orig
+                @test _alloc_release(t) == 0
+                @test _alloc_release_colview(t) == 0
+
+                adj = t'
+                @test KrylovKit.release!(adj) === nothing
+                @test KrylovKit._release_colview!(adj) === nothing
+                @test KrylovKit._releases_storage(adj) === false
+                @test t.data == orig
+                @test _alloc_release(adj) == 0
+                @test _alloc_release_colview(adj) == 0
+
+                b = KrylovKit.allocate_basis(StridedBasisSpec(), t, 4)
+                push!(b, t)
+                popped = pop!(b)
+                KrylovKit.release_basis!(b)
+                KrylovKit.release_basis!(b) # idempotent
+                @test t.data == orig
+                @test popped.data == orig
+            end
+        end
+    end
 end

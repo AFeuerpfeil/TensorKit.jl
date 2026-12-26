@@ -26,6 +26,34 @@ No-op on CPU arrays and non-derived views (including `SubArray`).
 @inline _release_blockview!(b::LinearAlgebra.Transpose) = _release_blockview!(parent(b))
 @inline _release_blockview!(b::LinearAlgebra.Diagonal) = _release_blockview!(b.diag)
 
+"""
+    _has_releasable_storage(data) -> Bool
+
+Internal trait returning `true` when `_release_owned_storage!(data)` frees reusable
+backing storage (e.g. `CuVector` device memory). Defaults to `false` on CPU arrays;
+specialized to `true` in `TensorKitCUDAExt`.
+"""
+@inline _has_releasable_storage(::Any) = false
+
+"""
+    _release_owned_storage!(data) -> nothing
+
+Internal hook to eagerly release an exclusively owned storage buffer (e.g. a full-span
+`CuVector` with `offset == 0` and `rc == 1`). No-op on CPU and non-CUDA arrays;
+specialized in `TensorKitCUDAExt`.
+"""
+@inline _release_owned_storage!(::Any) = nothing
+
+"""
+    _release_derived_storage!(data) -> nothing
+
+Internal hook to release a derived GPU storage view handle (e.g. a `StridedBasis` column
+view sharing a backing `DataRef`), decrementing the shared refcount without freeing an
+independently owned full-span buffer. No-op on CPU and non-CUDA arrays; specialized in
+`TensorKitCUDAExt`.
+"""
+@inline _release_derived_storage!(::Any) = nothing
+
 # Internal helper: construct a block view into `data` with range `r` and matrix size `sz`.
 # On CPU this is identical to `reshape(view(data, r), sz)`.
 # GPU extensions specialize `_make_block_mat` / `_make_block_vec` to produce a single-derivation
