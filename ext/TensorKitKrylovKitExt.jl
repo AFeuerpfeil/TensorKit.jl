@@ -15,6 +15,18 @@ const _WEIGHTS_CACHE_MAX_BYTES = 256 * 1024 * 1024 # 256 MiB
 const _WEIGHTS_CACHE_BYTES = Ref{Int}(0)
 const _WEIGHTS_CACHE = Dict{Tuple{Any, DataType}, Any}()
 
+function _empty_weights_cache!()::Nothing
+    lock(_WEIGHTS_CACHE_LOCK) do
+        empty!(_WEIGHTS_CACHE)
+        _WEIGHTS_CACHE_BYTES[] = 0
+    end
+    return nothing
+end
+
+function _weights_cache_bytes()::Int
+    return lock(() -> _WEIGHTS_CACHE_BYTES[], _WEIGHTS_CACHE_LOCK)
+end
+
 function _build_host_innerweights(W::HomSpace, ::Type{RT}, n::Int) where {RT <: Real}
     w = zeros(RT, n)
     for (c, (_, r)) in pairs(blockstructure(W))

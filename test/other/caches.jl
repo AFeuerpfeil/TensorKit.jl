@@ -83,6 +83,10 @@ MemoizationKit.@cached unrelated_cache(x) = [x]
         @test occursin("treebraider", info)
         @test empty_globalcaches!() === nothing
         @test all(isempty(cache) for (_, cache) in MemoizationKit.cache_info(TensorKit))
+        @test TensorKit.cache_bytes() == 0
+        @test TensorKit.cache_bytes(; weights_only = true) == 0
+        @test TensorKit.empty_caches!() === nothing
+        @test TensorKit.empty_caches!(; weights_only = true) === nothing
         @test unrelated_cache(1) === retained
     finally
         MemoizationKit.empty_caches!(unrelated_cache)

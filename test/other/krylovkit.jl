@@ -332,4 +332,84 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
             end
         end
     end
+
+    @testset "empty_caches! and cache_bytes for _WEIGHTS_CACHE" begin
+        @test isdefined(TensorKit, :empty_caches!)
+        @test isdefined(TensorKit, :cache_bytes)
+        @test !Base.isexported(TensorKit, :empty_caches!)
+        @test !Base.isexported(TensorKit, :cache_bytes)
+        @static if VERSION >= v"1.11.0-DEV.469"
+            @test Base.ispublic(TensorKit, :empty_caches!)
+            @test Base.ispublic(TensorKit, :cache_bytes)
+        end
+
+        @test TensorKit.empty_caches!() === nothing
+        @test TensorKit.cache_bytes(; weights_only = true) == 0
+        @test isempty(KrylovKitExt._WEIGHTS_CACHE)
+        @test KrylovKitExt._WEIGHTS_CACHE_BYTES[] == 0
+
+        W_su2 = V_su2 ⊗ V_su2 ← V_su2 ⊗ V_su2
+        x_f64 = randn(rng, Float64, W_su2)
+        x_c64 = randn(rng, ComplexF64, W_su2)
+        x_f32 = randn(rng, Float32, W_su2)
+        w_f64 = KrylovKit.innerweights(x_f64)
+        w_c64 = KrylovKit.innerweights(x_c64)
+        w_f32 = KrylovKit.innerweights(x_f32)
+        @test w_f64 == w_c64
+
+        wb = TensorKit.cache_bytes(; weights_only = true)
+        @test wb > 0
+        @test wb == sizeof(w_f64) + sizeof(w_f32) # Float64 & ComplexF64 share Float64 entry
+        @test wb == KrylovKitExt._WEIGHTS_CACHE_BYTES[]
+        @test TensorKit.cache_bytes() >= wb
+
+        # `weights_only = true` clears _WEIGHTS_CACHE without clearing MemoizationKit caches
+        ss_cache = only(TensorKit.MemoizationKit.cache_info(TensorKit.sectorstructure)).second
+        @test !isempty(ss_cache)
+        @test TensorKit.empty_caches!(; weights_only = true) === nothing
+        @test TensorKit.cache_bytes(; weights_only = true) == 0
+        @test isempty(KrylovKitExt._WEIGHTS_CACHE)
+        @test KrylovKitExt._WEIGHTS_CACHE_BYTES[] == 0
+        @test !isempty(ss_cache)
+
+        # Recomputing yields bit-identical weights
+        w_f64_re = KrylovKit.innerweights(x_f64)
+        w_f32_re = KrylovKit.innerweights(x_f32)
+        @test length(w_f64_re) == length(w_f64)
+        @test all(a === b for (a, b) in zip(w_f64_re, w_f64))
+        @test all(a === b for (a, b) in zip(w_f32_re, w_f32))
+        @test TensorKit.cache_bytes(; weights_only = true) == wb
+
+        # `empty_globalcaches!()` also clears _WEIGHTS_CACHE and MemoizationKit caches
+        @test TensorKit.empty_globalcaches!() === nothing
+        @test TensorKit.cache_bytes(; weights_only = true) == 0
+        @test isempty(KrylovKitExt._WEIGHTS_CACHE)
+        @test isempty(ss_cache)
+
+        # Thread-safety under concurrent reads and clears
+        errors = Channel{Any}(16)
+        tasks = [
+            Threads.@spawn begin
+                try
+                    for i in 1:40
+                        if iszero(i % 7)
+                            TensorKit.empty_caches!(; weights_only = true)
+                        elseif iszero(i % 5)
+                            b = TensorKit.cache_bytes(; weights_only = true)
+                            b >= 0 || error("negative cache bytes: $b")
+                        else
+                            wi = KrylovKit.innerweights(x_f64)
+                            all(a === b for (a, b) in zip(wi, w_f64)) || error("weight mismatch")
+                        end
+                    end
+                catch e
+                    put!(errors, e)
+                end
+            end for _ in 1:4
+        ]
+        foreach(wait, tasks)
+        @test isempty(errors)
+        @test TensorKit.empty_caches!(; weights_only = true) === nothing
+        @test TensorKit.cache_bytes(; weights_only = true) == 0
+    end
 end
