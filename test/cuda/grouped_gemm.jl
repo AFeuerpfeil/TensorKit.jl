@@ -75,7 +75,8 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
         @test !TensorKit.cu_buffers_overlap(dvec, TensorKit.upload_uncached(CuVector, Float32[4, 5]))
         @test TensorKit.cu_buffers_overlap(dvec, dvec)
         TensorKit.safe_unsafe_free!(dvec)
-        @test TensorKit.gemm_cache_bytes() == TensorKit.cache_bytes(; device_only = true, gemm = true)
+        @test TensorKit.cache_bytes(; device_only = true, gemm = true) ==
+            TensorKit.cache_bytes(; device_only = true, gemm = false) + TensorKit.gemm_cache_bytes()
 
         V = U1Space(0 => 3, 1 => 2)
         dA = _gg_to_gpu(_gg_rand_tm(rng, Float32, V ← V))
@@ -104,7 +105,10 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
                 A = CuVector{T, M}
                 tm = TensorMap(adapt(A, randn(rng, T, dim(Vd ← Vd))), Vd ← Vd)
                 dm = DiagonalTensorMap(adapt(A, randn(rng, T, reduceddim(Vd))), Vd)
-                sv = TensorKit.SectorVector(adapt(A, randn(rng, T, reduceddim(Vd))), Vd)
+                sv = TensorKit.SectorVector(
+                    adapt(A, randn(rng, T, reduceddim(Vd))),
+                    TensorKit.diagonalblockstructure(Vd ← Vd),
+                )
                 for obj in (tm, adjoint(tm), dm, sv)
                     @test TensorKit.blockview_releasable(obj)
                 end
@@ -139,13 +143,18 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
                 @test sv.data.data.rc.count[] == 0
             end
 
-            # Non-owning SubArray wrapping CUDA vector is non-releasable and never leaks rc
+            # Derived `view` of a `CuVector` returns a refcounted `CuVector` (not a `SubArray`):
+            # blockviews are releasable and `foreachblockview` must not leak refcounts.
             backing = CuVector{ComplexF32, CUDA.DeviceMemory}(randn(rng, ComplexF32, dim(Vd ← Vd) + 4))
             tm_sub = TensorMap(view(backing, 1:dim(Vd ← Vd)), Vd ← Vd)
-            @test !TensorKit.blockview_releasable(tm_sub)
+            @test tm_sub.data isa CuVector{ComplexF32, CUDA.DeviceMemory}
+            @test TensorKit.blockview_releasable(tm_sub)
+            @test backing.data.rc.count[] == 2
             TensorKit.foreachblockview(tm_sub) do _, (b,)
                 @test size(b, 1) == size(b, 2)
             end
+            @test backing.data.rc.count[] == 2
+            CUDA.unsafe_free!(tm_sub.data)
             @test backing.data.rc.count[] == 1
             CUDA.unsafe_free!(backing)
             @test backing.data.rc.count[] == 0
@@ -522,6 +531,9 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
         mul!(dCu, dAu, dBu, ComplexF32(1), ComplexF32(0))
         CUDA.synchronize()
         @test length(CUDAExt._TK_GEMM_CACHE) == 2
+        @test TensorKit.gemm_cache_bytes() > 0
+        @test TensorKit.cache_bytes(; device_only = true, gemm = true) ==
+            TensorKit.cache_bytes(; device_only = true, gemm = false) + TensorKit.gemm_cache_bytes()
 
         # Capture `Vp` with pre-seeded `-1` and signed `-0.0` (no prior warmup of `-1` needed)
         g = _gg_capture(cap_s) do
