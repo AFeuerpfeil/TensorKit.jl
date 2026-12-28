@@ -2,11 +2,7 @@
 # Grouped GEMM (`TensorKit._dense_block_mul!`) for CuVector-Backed TensorMaps
 # -----------------------------------------------------------------------------
 
-function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext; supported::Bool = true)::_GemmPlan
-    supported || return _GemmPlan(
-        ctx, false, nothing, nothing, nothing, 0, nothing,
-        _GemmBatchBucket[], GemmBlockDesc[], 0, false, nothing, UInt64(0), 0,
-    )
+function TensorKit.build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext)::_GemmPlan
     small_h, tiles_h, zero_h = GemmBlockDesc[], _GemmTileDesc[], GemmBlockDesc[]
     large_groups = Dict{NTuple{6, Int32}, Vector{GemmBlockDesc}}()
     max_dim, zero_max_tiles = 0, 0
@@ -52,10 +48,11 @@ function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext
         (nothing, nothing, nothing, nothing)
     end
     return _GemmPlan(
-        ctx, true, small_d, tiles_d, zero_d, min(zero_max_tiles, 1024),
+        ctx, small_d, tiles_d, zero_d, min(zero_max_tiles, 1024),
         large_d, buckets, singles, max_dim, false, nothing, UInt64(0), 0,
     )
 end
+const _build_gemm_plan = TensorKit.build_gemm_plan
 
 function _grouped_gemm_tile_kernel!(
         baseC, baseA, baseB, descs, tiles,
@@ -160,7 +157,7 @@ function _patch_gemm_ptrs_kernel!(
     return nothing
 end
 
-@inline function _raw_device_vec(a::CuVector{T}) where {T}
+@inline function TensorKit.raw_device_vec(a::CuVector{T}) where {T}
     ptr = _raw_cu_ptr(a)
     return CUDA.CuDeviceArray{T, 1, CUDA.CUDACore.AS.Global}(
         reinterpret(Core.LLVMPtr{T, CUDA.CUDACore.AS.Global}, ptr),
@@ -168,13 +165,13 @@ end
         a.maxsize - a.offset,
     )
 end
+const _raw_device_vec = TensorKit.raw_device_vec
 
-function _execute_gemm_plan!(
+function TensorKit.execute_gemm_plan!(
         plan::_GemmPlan,
         dataC::CuVector{T}, dataA::CuVector{T}, dataB::CuVector{T},
         α::T, β::T, transA::Bool, transB::Bool,
     ) where {T <: _GEMM_SUPPORTED_T}
-    plan.supported || throw(ArgumentError("TensorKit: cannot execute unsupported _GemmPlan"))
     has_singles = !isempty(plan.singles)
     has_batched = plan.large_descs !== nothing && !isempty(plan.buckets)
     has_cublas = has_singles || has_batched
@@ -250,8 +247,9 @@ function _execute_gemm_plan!(
     end
     return nothing
 end
+const _execute_gemm_plan! = TensorKit.execute_gemm_plan!
 
-function _get_dense_mul_plan(
+function TensorKit.get_dense_mul_plan(
         bsA, bsB, bsC, adjA::Bool, adjB::Bool, ::Type{T}, ctx::CUDA.CuContext;
         lease::Bool = false,
     )::_GemmPlan where {T}
@@ -293,8 +291,9 @@ function _get_dense_mul_plan(
     _drain_retired_streams!()
     return _cache_gemm_plan!(key, plan; lease)
 end
+const _get_dense_mul_plan = TensorKit.get_dense_mul_plan
 
-@inline function _cu_buffers_overlap(a::CuVector{Ta}, b::CuVector{Tb})::Bool where {Ta, Tb}
+@inline function TensorKit.cu_buffers_overlap(a::CuVector{Ta}, b::CuVector{Tb})::Bool where {Ta, Tb}
     (isempty(a) || isempty(b)) && return false
     Base.mightalias(a, b) || return false
     pa = UInt64(_raw_cu_ptr(a))
@@ -303,6 +302,7 @@ end
     eb = pb + UInt64(length(b)) * UInt64(sizeof(Tb))
     return (pa < eb) && (pb < ea)
 end
+const _cu_buffers_overlap = TensorKit.cu_buffers_overlap
 
 function TensorKit._dense_block_mul!(
         dataC::CuVector{T}, bsC,

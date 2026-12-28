@@ -35,7 +35,18 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
     cid = CUDAExt._gemm_ctx_id(ctx)
 
     @timedtestset "Zero ambiguities & piracies" begin
-        hook_names = (:_dense_block_mul!, :_reclaim_gpu_gemm_caches!, :_unpin_gpu_gemm_stream!)
+        hook_names = (
+            :_dense_block_mul!, :_reclaim_gpu_gemm_caches!, :_unpin_gpu_gemm_stream!,
+            :reclaim_gpu_gemm_caches!, :gemm_cache_bytes, :unpin_gpu_gemm_stream!,
+            :gemm_ctx_id, :cuda_ctx_isvalid, :gemm_stream_id, :is_gemm_capturing,
+            :gemm_device_id, :with_gemm_dev, :with_valid_ctx, :collect_valid_ctxs!,
+            :sync_context!, :is_stream_live, :alloc_on_helper_stream,
+            :ensure_gemm_scalars_seeded!, :gemm_scalar_ref, :raw_cu_ptr,
+            :cu_buffers_overlap, :safe_unsafe_free!, :upload_uncached, :raw_device_vec,
+            :get_ptr_scratch, :release_ptr_scratch!, :lookup_gemm_plan, :cache_gemm_plan!,
+            :build_gemm_plan, :execute_gemm_plan!, :release_gemm_plan!, :free_gemm_plan!,
+            :get_dense_mul_plan,
+        )
         ambs = Test.detect_ambiguities(TensorKit, CUDAExt)
         gg_ambs = filter(ambs) do (m1, m2)
             (m1.module === CUDAExt || m2.module === CUDAExt) &&
@@ -44,6 +55,101 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
         @test isempty(gg_ambs)
         @test isempty(filter(p -> p[1].name === :_dense_block_mul! || p[2].name === :_dense_block_mul!, ambs))
         Aqua.test_piracies(TensorKit)
+    end
+
+    @timedtestset "CUDA adapter & blockview protocol" begin
+        @test TensorKit.cuda_ctx() === ctx
+        @test TensorKit.cuda_ctx_id() == cid && cid != UInt(0)
+        @test TensorKit.gemm_ctx_id(ctx) == cid
+        @test TensorKit.cuda_ctx_isvalid(ctx)
+        @test TensorKit.gemm_stream_id(CUDA.stream()) == TensorKit.cuda_stream_id()
+        @test !TensorKit.is_gemm_capturing()
+        @test TensorKit.with_valid_ctx(() -> 42, ctx) == 42
+        @test TensorKit.alloc_on_helper_stream(() -> 7, ctx) == 7
+        dvec = TensorKit.upload_uncached(CuVector, Float32[1, 2, 3])
+        @test dvec isa CuVector{Float32} && Array(dvec) == Float32[1, 2, 3]
+        @test TensorKit.gemm_device_id(dvec) == Int(CUDA.deviceid(CUDA.device(dvec)))
+        @test TensorKit.with_gemm_dev(() -> 11, dvec) == 11
+        @test TensorKit.with_gemm_dev(() -> 13, CUDA.device(dvec)) == 13
+        @test TensorKit.raw_device_vec(dvec) isa CUDA.CuDeviceArray
+        @test !TensorKit.cu_buffers_overlap(dvec, TensorKit.upload_uncached(CuVector, Float32[4, 5]))
+        @test TensorKit.cu_buffers_overlap(dvec, dvec)
+        TensorKit.safe_unsafe_free!(dvec)
+        @test TensorKit.gemm_cache_bytes() == TensorKit.cache_bytes(; device_only = true, gemm = true)
+
+        V = U1Space(0 => 3, 1 => 2)
+        dA = _gg_to_gpu(_gg_rand_tm(rng, Float32, V ← V))
+        @test TensorKit.blockview_releasable(dA)
+        @test TensorKit.blockview_releasable(adjoint(dA))
+        seen = 0
+        TensorKit.foreachblockview(dA, adjoint(dA)) do _, (b1, b2)
+            seen += 1
+            @test size(b1) == size(b2)
+        end
+        @test seen == length(blocksectors(dA))
+        c0 = first(blocksectors(dA))
+        got = TensorKit.with_blockviews(c0, dA) do _, (b,)
+            size(b)
+        end
+        @test got == size(block(dA, c0))
+
+        # Releasability & zero-leak refcounting across all CUDA storage types
+        @timedtestset "Blockview releasability across CUDA storage types" begin
+            Vd = U1Space(0 => 4, 1 => 3, -1 => 2)
+            for (T, M) in (
+                    (Float32, CUDA.DeviceMemory),
+                    (ComplexF32, CUDA.UnifiedMemory),
+                    (ComplexF64, CUDA.HostMemory),
+                )
+                A = CuVector{T, M}
+                tm = TensorMap(adapt(A, randn(rng, T, dim(Vd ← Vd))), Vd ← Vd)
+                dm = DiagonalTensorMap(adapt(A, randn(rng, T, reduceddim(Vd))), Vd)
+                sv = TensorKit.SectorVector(adapt(A, randn(rng, T, reduceddim(Vd))), Vd)
+                for obj in (tm, adjoint(tm), dm, sv)
+                    @test TensorKit.blockview_releasable(obj)
+                end
+                @test tm.data.data.rc.count[] == 1
+                @test dm.data.data.rc.count[] == 1
+                @test sv.data.data.rc.count[] == 1
+
+                TensorKit.foreachblockview(tm, adjoint(tm), dm) do _, (b1, b2, b3)
+                    @test size(b1) == size(b2) == size(b3)
+                end
+                TensorKit.foreachblockview(sv) do _, (bsv,)
+                    @test length(bsv) >= 0
+                end
+                TensorKit.with_blockviews(U1Irrep(0), tm, dm) do _, (b1, b2)
+                    @test size(b1) == size(b2)
+                end
+                b0 = TensorKit.blockview(tm, U1Irrep(0))
+                try
+                    @test size(b0) == (4, 4)
+                finally
+                    TensorKit.release_blockview!(b0)
+                end
+                @test tm.data.data.rc.count[] == 1
+                @test dm.data.data.rc.count[] == 1
+                @test sv.data.data.rc.count[] == 1
+
+                CUDA.unsafe_free!(tm.data)
+                CUDA.unsafe_free!(dm.data)
+                CUDA.unsafe_free!(sv.data)
+                @test tm.data.data.rc.count[] == 0
+                @test dm.data.data.rc.count[] == 0
+                @test sv.data.data.rc.count[] == 0
+            end
+
+            # Non-owning SubArray wrapping CUDA vector is non-releasable and never leaks rc
+            backing = CuVector{ComplexF32, CUDA.DeviceMemory}(randn(rng, ComplexF32, dim(Vd ← Vd) + 4))
+            tm_sub = TensorMap(view(backing, 1:dim(Vd ← Vd)), Vd ← Vd)
+            @test !TensorKit.blockview_releasable(tm_sub)
+            TensorKit.foreachblockview(tm_sub) do _, (b,)
+                @test size(b, 1) == size(b, 2)
+            end
+            @test backing.data.rc.count[] == 1
+            CUDA.unsafe_free!(backing)
+            @test backing.data.rc.count[] == 0
+        end
     end
 
     @timedtestset "mul! & @tensor parity across symmetries and dtypes" begin
@@ -279,12 +385,14 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
         @test p_route.max_dim == 100
         CUDAExt._free_gemm_plan!(p_route)
 
-        p_unsup = CUDAExt._build_gemm_plan(first(_layout(route_shapes, false, false)), ctx; supported = false)
-        @test !p_unsup.supported && isempty(p_unsup.singles) && isempty(p_unsup.buckets)
-        @test_throws ArgumentError CUDAExt._execute_gemm_plan!(
-            p_unsup, CuVector{Float32}(undef, 1), CuVector{Float32}(undef, 1), CuVector{Float32}(undef, 1),
+        p_empty = TensorKit.build_gemm_plan(TensorKit.GemmBlockDesc[], ctx)
+        @test p_empty isa TensorKit.AbstractGemmPlan
+        @test isempty(p_empty.singles) && isempty(p_empty.buckets) && p_empty.max_dim == 0
+        TensorKit.execute_gemm_plan!(
+            p_empty, CuVector{Float32}(undef, 1), CuVector{Float32}(undef, 1), CuVector{Float32}(undef, 1),
             1.0f0, 0.0f0, false, false,
         )
+        TensorKit.free_gemm_plan!(p_empty)
 
         # Singles-only: parity across all dtypes/transposes, no pointer scratch allocated
         singles_shapes = [(96, 80, 72), (70, 90, 100), (70, 90, 100)]

@@ -8,19 +8,8 @@ const _GEMM_TILE = 16
 # members are dispatched as direct per-block `cublasGemmEx` calls (`_GemmPlan.singles`), skipping the
 # pointer-scratch patch kernel + `cublasGemmBatchedEx`; larger groups stay batched (`_GemmPlan.buckets`).
 const _GEMM_DIRECT_MAX_COUNT = 2
-const _GEMM_SUPPORTED_T = Union{Float32, ComplexF32, Float64, ComplexF64}
-
-struct GemmBlockDesc
-    offA::Int64
-    offB::Int64
-    offC::Int64
-    m::Int32
-    n::Int32
-    k::Int32
-    lda::Int32
-    ldb::Int32
-    ldc::Int32
-end
+const _GEMM_SUPPORTED_T = TensorKit.GemmSupportedEltype
+const GemmBlockDesc = TensorKit.GemmBlockDesc
 
 struct _GemmTileDesc
     desc_idx::Int32
@@ -98,9 +87,8 @@ end
         a.T === b.T && a.cid === b.cid
 end
 
-mutable struct _GemmPlan
+mutable struct _GemmPlan <: TensorKit.AbstractGemmPlan
     ctx::CUDA.CuContext
-    supported::Bool  # shared with `MPSKitCUDAExt` (e.g. `mul_front!` unsupported-shape sentinel)
     small_descs::Union{Nothing, CuVector{GemmBlockDesc}}
     small_tiles::Union{Nothing, CuVector{_GemmTileDesc}}
     zero_descs::Union{Nothing, CuVector{GemmBlockDesc}}
@@ -117,12 +105,12 @@ mutable struct _GemmPlan
     multi_stream::Bool
 end
 function _GemmPlan(
-        ctx, supported, small_descs, small_tiles, zero_descs, zero_max_tiles,
+        ctx, small_descs, small_tiles, zero_descs, zero_max_tiles,
         large_descs, buckets, singles, max_dim, pinned_for_graph, pinned_streams,
         last_used, in_flight::Integer,
     )
     return _GemmPlan(
-        ctx, supported, small_descs, small_tiles, zero_descs, zero_max_tiles,
+        ctx, small_descs, small_tiles, zero_descs, zero_max_tiles,
         large_descs, buckets, singles, max_dim, pinned_for_graph, pinned_streams,
         UInt64(last_used), Threads.Atomic{Int}(Int(in_flight)), nothing, false,
     )
@@ -295,11 +283,12 @@ const _TLS_CTX_STREAM_KEY = :_TENSORKIT_GEMM_CTX_STREAM_CACHE
     return c
 end
 
-# Context/stream/scalar helpers below are also shared with `MPSKitCUDAExt`.
+# Context/stream/scalar helpers below implement `TensorKit`'s CUDA adapter API
+# (with `_`-prefixed aliases preserved for internal & compatibility callers).
 @inline function _cuda_ctx()
     return isdefined(CUDA, :context) ? CUDA.context() : CUDA.current_context()
 end
-@inline function _gemm_ctx_id(ctx::CUDA.CuContext)::UInt
+@inline function TensorKit.gemm_ctx_id(ctx::CUDA.CuContext)::UInt
     c = _get_tls_ctx_stream()
     if c.cid != UInt(0) && c.ctx_ref.value === ctx
         return c.cid
@@ -311,14 +300,17 @@ end
     end
     return cid
 end
-@inline _cuda_ctx_id()::UInt = _gemm_ctx_id(_cuda_ctx())
-@inline function _cuda_ctx_isvalid(ctx::CUDA.CuContext)::Bool
+const _gemm_ctx_id = TensorKit.gemm_ctx_id
+@inline _cuda_ctx_id()::UInt = TensorKit.gemm_ctx_id(_cuda_ctx())
+@inline function TensorKit.cuda_ctx_isvalid(ctx::CUDA.CuContext)::Bool
     cc = CUDA.CUDACore
     return isdefined(cc, :isvalid) ? cc.isvalid(ctx) : true
 end
+const _cuda_ctx_isvalid = TensorKit.cuda_ctx_isvalid
+@inline TensorKit.is_gemm_capturing(st::CUDA.CuStream)::Bool = CUDA.CUDACore.is_capturing(st)
 @inline _is_gemm_capturing()::Bool = CUDA.CUDACore.is_capturing()
 
-function _gemm_stream_id(st::CUDA.CuStream = CUDA.stream())::UInt64
+function TensorKit.gemm_stream_id(st::CUDA.CuStream)::UInt64
     tls_c = _get_tls_ctx_stream()
     if tls_c.sid != UInt64(0) && tls_c.st_ref.value === st
         return tls_c.sid
@@ -342,7 +334,7 @@ function _gemm_stream_id(st::CUDA.CuStream = CUDA.stream())::UInt64
     uid == UInt64(0) && return UInt64(0)
     lock(_TK_STREAM_ID_LOCK) do
         if length(_TK_STREAM_IDS) > 64
-            filter!(p -> _is_stream_live(p.second[1]), _TK_STREAM_IDS)
+            filter!(p -> TensorKit.is_stream_live(p.second[1]), _TK_STREAM_IDS)
         end
         _TK_STREAM_IDS[oid] = (WeakRef(st), uid)
     end
@@ -350,42 +342,36 @@ function _gemm_stream_id(st::CUDA.CuStream = CUDA.stream())::UInt64
     tls_c.sid = uid
     return uid
 end
+@inline _gemm_stream_id(st::CUDA.CuStream = CUDA.stream())::UInt64 = TensorKit.gemm_stream_id(st)
 @inline _cuda_stream_id()::UInt = UInt(_gemm_stream_id())
 
-@inline _gemm_scalar(::Type{T}, x::Number) where {T} = convert(T, x)
-@inline _gemm_scalar(::Type{T}, ::TensorOperations.One) where {T} = one(T)
-@inline _gemm_scalar(::Type{T}, ::TensorOperations.Zero) where {T} = zero(T)
+const _gemm_scalar = TensorKit.gemm_scalar
 @inline _norm_gemm_scalar(val::T) where {T <: _GEMM_SUPPORTED_T} = val + zero(T)
-@inline _gemm_device_id(data::CuArray)::Int = Int(CUDA.deviceid(CUDA.device(data)))
+@inline TensorKit.gemm_device_id(data::CuArray)::Int = Int(CUDA.deviceid(CUDA.device(data)))
+const _gemm_device_id = TensorKit.gemm_device_id
+@inline TensorKit.with_gemm_dev(f::F, dev::CUDA.CuDevice) where {F} =
+    CUDA.device() == dev ? f() : CUDA.device!(f, dev)
+@inline TensorKit.with_gemm_dev(f::F, data::CuArray) where {F} =
+    TensorKit.with_gemm_dev(f, CUDA.device(data))
 @inline _with_gemm_dev(f::F, did::Int) where {F} =
     Int(CUDA.deviceid(CUDA.device())) == did ? f() : CUDA.device!(f, did)
 @inline _gemm_compute_type(::Type{T}) where {T <: Union{Float32, ComplexF32}} = CUDA.cuBLAS.CUBLAS_COMPUTE_32F
 @inline _gemm_compute_type(::Type{T}) where {T <: Union{Float64, ComplexF64}} = CUDA.cuBLAS.CUBLAS_COMPUTE_64F
 @inline _is_common_gemm_scalar(v) = iszero(v) || v == one(v) || v == convert(typeof(v), -1)
 
-@inline _raw_cu_ptr(a::CuArray{T}) where {T} = convert(CuPtr{T}, a.data[].mem) + a.offset
-@inline _raw_cu_ptr(r::CUDA.CUDACore.CuRefValue{T}) where {T} = convert(CuPtr{T}, r.buf.mem)
-@inline _raw_cu_ptr(x) = x
+@inline TensorKit.raw_cu_ptr(a::CuArray{T}) where {T} = convert(CuPtr{T}, a.data[].mem) + a.offset
+@inline TensorKit.raw_cu_ptr(r::CUDA.CUDACore.CuRefValue{T}) where {T} = convert(CuPtr{T}, r.buf.mem)
+const _raw_cu_ptr = TensorKit.raw_cu_ptr
 
 @inline function _drain_retired_streams!()::Nothing
     CUDA.functional() && !_is_gemm_capturing() && isdefined(CUDA.CUDACore, :drain_retired) && CUDA.CUDACore.drain_retired()
     return nothing
 end
 
-@inline _is_stream_live(wr::Union{Nothing, WeakRef})::Bool =
-    wr === nothing || ((s = wr.value) isa CUDA.CuStream && CUDA.CUDACore.isvalid(s))
-
-@inline function _is_stream_entry_live_other(
-        entry_sid::UInt64,
-        wr::Union{Nothing, WeakRef},
-        sid::UInt64,
-        stream::Union{Nothing, CUDA.CuStream} = nothing,
-    )::Bool
-    _is_stream_live(wr) || return false
-    (sid != UInt64(0) && entry_sid == sid) && return false
-    (stream !== nothing && wr !== nothing && wr.value === stream) && return false
-    return true
-end
+@inline TensorKit.is_stream_live(wr::WeakRef)::Bool =
+    (s = wr.value) isa CUDA.CuStream && CUDA.CUDACore.isvalid(s)
+const _is_stream_live = TensorKit.is_stream_live
+const _is_stream_entry_live_other = TensorKit.is_stream_entry_live_other
 
 # Capture-stream lifetime contract: pinned entries track capture streams via `WeakRef` so
 # GC'd dead streams do not leak cache entries forever. Callers MUST keep the capture
@@ -427,9 +413,11 @@ end
 end
 
 @inline _acquire_gemm_plan!(p::_GemmPlan)::Nothing = _atomic_inc_in_flight!(p)
-@inline _release_gemm_plan!(p::_GemmPlan)::Nothing = _atomic_dec_in_flight!(p)
+@inline TensorKit.release_gemm_plan!(p::_GemmPlan)::Nothing = _atomic_dec_in_flight!(p)
+const _release_gemm_plan! = TensorKit.release_gemm_plan!
 @inline _acquire_ptr_scratch!(ps::_GemmPtrScratch)::Nothing = _atomic_inc_in_flight!(ps)
-@inline _release_ptr_scratch!(ps::_GemmPtrScratch)::Nothing = _atomic_dec_in_flight!(ps)
+@inline TensorKit.release_ptr_scratch!(ps::_GemmPtrScratch)::Nothing = _atomic_dec_in_flight!(ps)
+const _release_ptr_scratch! = TensorKit.release_ptr_scratch!
 
 # Requires the caller to hold `_TK_GEMM_LOCK`. See `_is_entry_pinned` for the stream-lifetime contract.
 function _pin_shared_entry_locked!(e::Union{_GemmPlan, _GemmScalarEntry}, st::CUDA.CuStream, sid::UInt64)::Nothing
@@ -476,18 +464,21 @@ function _get_alloc_stream(ctx::CUDA.CuContext)::CUDA.CuStream
     end
 end
 
-function _alloc_on_helper_stream(f::F, ctx::CUDA.CuContext = _cuda_ctx()) where {F}
+function TensorKit.alloc_on_helper_stream(f::F, ctx::CUDA.CuContext) where {F}
     hs = _get_alloc_stream(ctx)
     res = CUDA.stream() == hs ? f() : CUDA.stream!(f, hs)
     CUDA.synchronize(hs)
     return res
 end
+@inline _alloc_on_helper_stream(f::F, ctx::CUDA.CuContext = _cuda_ctx()) where {F} =
+    TensorKit.alloc_on_helper_stream(f, ctx)
 
-@inline function _upload_uncached(vec::Vector{X})::CuVector{X} where {X}
+@inline function TensorKit.upload_uncached(::Type{<:CuVector}, vec::AbstractVector{X})::CuVector{X} where {X}
     cu = CuVector{X}(undef, length(vec))
     isempty(vec) || copyto!(cu, vec)
     return cu
 end
+@inline _upload_uncached(vec::AbstractVector) = TensorKit.upload_uncached(CuVector, vec)
 
 function _pin_graph_ref_locked!(ctx::CUDA.CuContext, sid::UInt64, wr::Union{Nothing, WeakRef}, obj)::Nothing
     slot = get!(() -> (ctx, Tuple{UInt64, Union{Nothing, WeakRef}, Any}[]), _GRAPH_PINNED_REFS, _gemm_ctx_id(ctx))
@@ -495,7 +486,7 @@ function _pin_graph_ref_locked!(ctx::CUDA.CuContext, sid::UInt64, wr::Union{Noth
     return nothing
 end
 
-function _ensure_gemm_scalars_seeded!(ctx::CUDA.CuContext, ::Type{T})::Nothing where {T <: _GEMM_SUPPORTED_T}
+function TensorKit.ensure_gemm_scalars_seeded!(ctx::CUDA.CuContext, ::Type{T})::Nothing where {T <: _GEMM_SUPPORTED_T}
     cid = _gemm_ctx_id(ctx)
     lock(() -> (cid, T) in _TK_GEMM_SCALAR_SEEDED, _TK_GEMM_LOCK) && return nothing
     _is_gemm_capturing() && return nothing
@@ -519,8 +510,9 @@ function _ensure_gemm_scalars_seeded!(ctx::CUDA.CuContext, ::Type{T})::Nothing w
     _sync_and_free_gemm_victims!(; scalars = victims, graph_refs = dead_gr)
     return nothing
 end
+const _ensure_gemm_scalars_seeded! = TensorKit.ensure_gemm_scalars_seeded!
 
-function _gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _GEMM_SUPPORTED_T}
+function TensorKit.gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _GEMM_SUPPORTED_T}
     cid = _gemm_ctx_id(ctx)
     vnorm = _norm_gemm_scalar(val)
     key = (cid, T, vnorm)
@@ -573,8 +565,11 @@ function _gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _G
     _sync_and_free_gemm_victims!(; scalars = victims, graph_refs = dead_gr)
     return res
 end
+@inline TensorKit.gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val) where {T <: _GEMM_SUPPORTED_T} =
+    TensorKit.gemm_scalar_ref(ctx, T, _gemm_scalar(T, val))
+const _gemm_scalar_ref = TensorKit.gemm_scalar_ref
 
-function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = false)::_GemmPtrScratch
+function TensorKit.get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = false)::_GemmPtrScratch
     st = CUDA.stream()
     sid = _gemm_stream_id(st)
     capturing = _is_gemm_capturing()
@@ -665,10 +660,11 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = false)::_G
     end
     return res
 end
+const _get_ptr_scratch = TensorKit.get_ptr_scratch
 
-function _lookup_gemm_plan(
+function TensorKit.lookup_gemm_plan(
         key,
-        st::CUDA.CuStream = CUDA.stream(),
+        st::CUDA.CuStream,
         capturing::Bool = _is_gemm_capturing(),
         sid::UInt64 = _gemm_stream_id(st);
         lease::Bool = false,
@@ -686,8 +682,17 @@ function _lookup_gemm_plan(
         return nothing
     end
 end
+@inline function _lookup_gemm_plan(
+        key,
+        st::CUDA.CuStream = CUDA.stream(),
+        capturing::Bool = _is_gemm_capturing(),
+        sid::UInt64 = _gemm_stream_id(st);
+        lease::Bool = false,
+    )::Union{Nothing, _GemmPlan}
+    return TensorKit.lookup_gemm_plan(key, st, capturing, sid; lease)
+end
 
-function _cache_gemm_plan!(key, plan::_GemmPlan; lease::Bool = false)::_GemmPlan
+function TensorKit.cache_gemm_plan!(key, plan::_GemmPlan; lease::Bool = false)::_GemmPlan
     st = CUDA.functional() ? CUDA.stream() : nothing
     res, evicted, discard, dead_gr = lock(_TK_GEMM_LOCK) do
         dgr = _prune_dead_gemm_caches_locked!()
@@ -717,18 +722,20 @@ function _cache_gemm_plan!(key, plan::_GemmPlan; lease::Bool = false)::_GemmPlan
     end
     return res
 end
+const _cache_gemm_plan! = TensorKit.cache_gemm_plan!
 
 # -----------------------------------------------------------------------------
 # Stream-Safe Synchronization, Eviction & Reclaim for Grouped GEMM Caches
 # -----------------------------------------------------------------------------
 
-function _with_valid_ctx(f::F, ctx::CUDA.CuContext) where {F}
+function TensorKit.with_valid_ctx(f::F, ctx::CUDA.CuContext) where {F}
     CUDA.CUDACore.isvalid(ctx) || return nothing
     _cuda_ctx() == ctx && return f()
     return CUDA.CUDACore.context!(f, ctx)
 end
+const _with_valid_ctx = TensorKit.with_valid_ctx
 
-function _collect_valid_ctxs!(ctxs::Vector{CUDA.CuContext}, entries)::Nothing
+function TensorKit.collect_valid_ctxs!(ctxs::Vector{CUDA.CuContext}, entries)::Nothing
     for e in entries
         ctx = e.ctx
         if CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs)
@@ -737,8 +744,9 @@ function _collect_valid_ctxs!(ctxs::Vector{CUDA.CuContext}, entries)::Nothing
     end
     return nothing
 end
+const _collect_valid_ctxs! = TensorKit.collect_valid_ctxs!
 
-function _sync_context!(ctx::CUDA.CuContext)::Bool
+function TensorKit.sync_context!(ctx::CUDA.CuContext)::Bool
     (CUDA.functional() && CUDA.CUDACore.isvalid(ctx)) || return false
     res = _with_valid_ctx(ctx) do
         CUDA.CUDACore.is_capturing() && return false
@@ -747,6 +755,7 @@ function _sync_context!(ctx::CUDA.CuContext)::Bool
     end
     return res === true
 end
+const _sync_context! = TensorKit.sync_context!
 
 function _safe_unsafe_free!(v)::Nothing
     v === nothing && return nothing
@@ -757,13 +766,16 @@ function _safe_unsafe_free!(v)::Nothing
     end
     return nothing
 end
+@inline TensorKit.safe_unsafe_free!(v::CUDA.AnyCuArray)::Nothing = _safe_unsafe_free!(v)
+@inline TensorKit.safe_unsafe_free!(v::CUDA.CUDACore.CuRefValue)::Nothing = _safe_unsafe_free!(v)
 
-function _free_gemm_plan!(p::_GemmPlan)::Nothing
+function TensorKit.free_gemm_plan!(p::_GemmPlan)::Nothing
     _with_valid_ctx(p.ctx) do
         foreach(_safe_unsafe_free!, (p.small_descs, p.small_tiles, p.zero_descs, p.large_descs))
     end
     return nothing
 end
+const _free_gemm_plan! = TensorKit.free_gemm_plan!
 
 function _free_ptr_scratch!(ps::_GemmPtrScratch)::Nothing
     _with_valid_ctx(ps.ctx) do
