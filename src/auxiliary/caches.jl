@@ -22,6 +22,10 @@ function _reclaim_gpu_gemm_caches!(; include_pinned::Bool = false)::Nothing
     isnothing(ext) || Base.invokelatest(() -> ext._reclaim_gemm_cache!(include_pinned))
     return nothing
 end
+function _gpu_gemm_cache_bytes()::Int
+    ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    return isnothing(ext) ? 0 : Base.invokelatest(() -> ext._gemm_cache_bytes())::Int
+end
 function _unpin_gpu_gemm_stream!(stream)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
     isnothing(ext) || Base.invokelatest(() -> ext._unpin_gpu_gemm_stream_ext!(stream))
@@ -67,10 +71,31 @@ end
 
 # Default per-cache byte cap for device tree-transformer caches (512 MiB each).
 # Read by `MemoizationKit.default_cache_settings` when a device cache is first created;
-# `MemoizationKit` preferences (`[TensorKit.MemoizationKit.<fn>]`) and runtime
-# `MemoizationKit.set_cache_size!` calls take precedence.
+# use [`set_device_cache_bytes!`](@ref) to update both the default for future caches and
+# all already-instantiated device tree-transformer caches.
 const DEFAULT_DEVICE_TREE_CACHE_BYTES = 512 * 1024 * 1024
 const DEVICE_TREE_CACHE_MAX_BYTES = Ref{Int}(DEFAULT_DEVICE_TREE_CACHE_BYTES)
+
+"""
+    set_device_cache_bytes!(n::Integer)::Int
+
+Set the per-cache byte limit for GPU device tree-transformer caches (`device_treebraider`,
+`device_treetransposer`, `device_treetracer`, `device_treetwister`) to `n` bytes (`n >= 0`).
+Updates `DEVICE_TREE_CACHE_MAX_BYTES[]` for newly created caches and resizes all existing
+device tree-transformer `MemoizationKit` caches via `MemoizationKit.set_cache_size!`
+(evicting entries immediately if needed). Returns `Int(n)`.
+
+See also [`cache_bytes`](@ref) and [`empty_caches!`](@ref).
+"""
+function set_device_cache_bytes!(n::Integer)::Int
+    nb = Int(n)
+    nb >= 0 || throw(ArgumentError("`n` must be non-negative, got $nb"))
+    DEVICE_TREE_CACHE_MAX_BYTES[] = nb
+    for f in _DEVICE_TREE_CACHE_FUNCTIONS
+        MemoizationKit.set_cache_size!(f, nb; by = MemoizationKit.cachesize)
+    end
+    return nb
+end
 
 function _memoization_cache_bytes(cache)::Int
     stats = MemoizationKit.cache_stats(cache)
@@ -117,29 +142,32 @@ function empty_caches!(; weights_only::Bool = false, device_only::Bool = false):
 end
 
 """
-    cache_bytes(; weights_only::Bool = false, device_only::Bool = false)::Int
+    cache_bytes(; weights_only::Bool = false, device_only::Bool = false, gemm::Bool = !device_only)::Int
 
 Return the tracked size in bytes of TensorKit's global caches.
 
 When `weights_only = true`, returns only the tracked byte size of the `TensorKitKrylovKitExt`
 non-Abelian inner-product weights cache in O(1) time (or `0` when the extension is not loaded).
-When `device_only = true`, returns only the tracked byte size of the GPU device
-tree-transformer caches (`device_treebraider`, `device_treetransposer`, `device_treetracer`,
-`device_treetwister`; `0` when empty or when no GPU extension has populated them).
-When both flags are `false` (default), sums the weights cache and all `MemoizationKit`
+When `device_only = true`, returns the tracked byte size of the GPU device tree-transformer
+caches (`device_treebraider`, `device_treetransposer`, `device_treetracer`,
+`device_treetwister`; `0` when empty or when no GPU extension has populated them), plus
+grouped-GEMM device buffers when `gemm = true` (defaults to `false` when `device_only = true`
+to match `empty_caches!(; device_only = true)`).
+When both flags are `false` (default), sums the weights cache, all `MemoizationKit`
 cached-value sizes owned by `TensorKit` (using `cache_stats(c).currentsize` when
 byte-measured, otherwise summing `MemoizationKit.cachesize` over a thread-safe snapshot of
-values). Device-side CUDA grouped-GEMM buffers are not included. Passing both
-`weights_only = true` and `device_only = true` throws an `ArgumentError`.
+values), and — when `gemm = true` (default) — CUDA grouped-GEMM device buffers (plans,
+pointer scratch, scalar refs, graph-pinned refs, and deferred victims).
+Passing both `weights_only = true` and `device_only = true` throws an `ArgumentError`.
 
-See also [`empty_caches!`](@ref) and [`empty_globalcaches!`](@ref).
+See also [`empty_caches!`](@ref), [`empty_globalcaches!`](@ref), and [`set_device_cache_bytes!`](@ref).
 """
-function cache_bytes(; weights_only::Bool = false, device_only::Bool = false)::Int
+function cache_bytes(; weights_only::Bool = false, device_only::Bool = false, gemm::Bool = !device_only)::Int
     weights_only && device_only &&
         throw(ArgumentError("`weights_only` and `device_only` cannot both be true"))
     weights_only && return _weights_cache_bytes()
     if device_only
-        total = 0
+        total = gemm ? _gpu_gemm_cache_bytes() : 0
         for f in _DEVICE_TREE_CACHE_FUNCTIONS
             for (_, cache) in MemoizationKit.cache_info(f)
                 total += _memoization_cache_bytes(cache)
@@ -147,7 +175,7 @@ function cache_bytes(; weights_only::Bool = false, device_only::Bool = false)::I
         end
         return total
     end
-    total = _weights_cache_bytes()
+    total = _weights_cache_bytes() + (gemm ? _gpu_gemm_cache_bytes() : 0)
     for (_, cache) in MemoizationKit.cache_info(TensorKit)
         total += _memoization_cache_bytes(cache)
     end
@@ -155,7 +183,7 @@ function cache_bytes(; weights_only::Bool = false, device_only::Bool = false)::I
 end
 
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Meta.parse("public empty_caches!, cache_bytes, DEVICE_TREE_CACHE_MAX_BYTES"))
+    eval(Meta.parse("public empty_caches!, cache_bytes, set_device_cache_bytes!, DEVICE_TREE_CACHE_MAX_BYTES"))
 end
 
 """

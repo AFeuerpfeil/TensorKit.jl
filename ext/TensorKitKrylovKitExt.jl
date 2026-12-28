@@ -6,18 +6,78 @@ using TensorKit: TensorMap, AdjointTensorMap, IndexSpace, HomSpace, InnerProduct
 using KrylovKit: KrylovKit
 
 # ==============================================================================
-# Thread-safe bounded host cache for non-Abelian inner-product weights
+# Thread-safe bounded LRU host cache for non-Abelian inner-product weights
 # ==============================================================================
+
+mutable struct _WeightsCacheNode
+    key::Tuple{Any, DataType}
+    val::Any
+    bytes::Int
+    prev::Union{Nothing, _WeightsCacheNode}
+    next::Union{Nothing, _WeightsCacheNode}
+end
 
 const _WEIGHTS_CACHE_LOCK = ReentrantLock()
 const _WEIGHTS_CACHE_MAX = 256
 const _WEIGHTS_CACHE_MAX_BYTES = 256 * 1024 * 1024 # 256 MiB
 const _WEIGHTS_CACHE_BYTES = Ref{Int}(0)
-const _WEIGHTS_CACHE = Dict{Tuple{Any, DataType}, Any}()
+const _WEIGHTS_CACHE = Dict{Tuple{Any, DataType}, _WeightsCacheNode}()
+const _WEIGHTS_LRU_HEAD = Ref{Union{Nothing, _WeightsCacheNode}}(nothing) # MRU
+const _WEIGHTS_LRU_TAIL = Ref{Union{Nothing, _WeightsCacheNode}}(nothing) # LRU
+
+@inline function _weights_lru_detach_locked!(node::_WeightsCacheNode)::Nothing
+    p, n = node.prev, node.next
+    if p === nothing
+        _WEIGHTS_LRU_HEAD[] = n
+    else
+        p.next = n
+    end
+    if n === nothing
+        _WEIGHTS_LRU_TAIL[] = p
+    else
+        n.prev = p
+    end
+    node.prev = nothing
+    node.next = nothing
+    return nothing
+end
+
+@inline function _weights_lru_push_front_locked!(node::_WeightsCacheNode)::Nothing
+    h = _WEIGHTS_LRU_HEAD[]
+    node.prev = nothing
+    node.next = h
+    if h === nothing
+        _WEIGHTS_LRU_TAIL[] = node
+    else
+        h.prev = node
+    end
+    _WEIGHTS_LRU_HEAD[] = node
+    return nothing
+end
+
+@inline function _weights_lru_touch_locked!(node::_WeightsCacheNode)::Nothing
+    node === _WEIGHTS_LRU_HEAD[] && return nothing
+    _weights_lru_detach_locked!(node)
+    _weights_lru_push_front_locked!(node)
+    return nothing
+end
+
+function _weights_lru_evict_locked!(max_entries::Int, max_bytes::Int)::Nothing
+    while length(_WEIGHTS_CACHE) > max_entries || _WEIGHTS_CACHE_BYTES[] > max_bytes
+        tail = _WEIGHTS_LRU_TAIL[]
+        tail === nothing && break
+        _weights_lru_detach_locked!(tail)
+        delete!(_WEIGHTS_CACHE, tail.key)
+        _WEIGHTS_CACHE_BYTES[] -= tail.bytes
+    end
+    return nothing
+end
 
 function _empty_weights_cache!()::Nothing
     lock(_WEIGHTS_CACHE_LOCK) do
         empty!(_WEIGHTS_CACHE)
+        _WEIGHTS_LRU_HEAD[] = nothing
+        _WEIGHTS_LRU_TAIL[] = nothing
         _WEIGHTS_CACHE_BYTES[] = 0
     end
     return nothing
@@ -37,22 +97,41 @@ end
 
 function _cached_host_innerweights(W::HomSpace, ::Type{RT}, n::Int)::Vector{RT} where {RT <: Real}
     key = (W, RT)
-    lock(_WEIGHTS_CACHE_LOCK) do
-        cached = get(_WEIGHTS_CACHE, key, nothing)
-        if cached !== nothing && length(cached::Vector{RT}) == n
-            return cached::Vector{RT}
+    cached = lock(_WEIGHTS_CACHE_LOCK) do
+        node = get(_WEIGHTS_CACHE, key, nothing)
+        if node !== nothing
+            val = node.val
+            if val isa Vector{RT} && length(val) == n
+                _weights_lru_touch_locked!(node)
+                return val
+            end
         end
-        w = _build_host_innerweights(W, RT, n)
-        wbytes = sizeof(w)
-        if length(_WEIGHTS_CACHE) >= _WEIGHTS_CACHE_MAX ||
-                _WEIGHTS_CACHE_BYTES[] + wbytes > _WEIGHTS_CACHE_MAX_BYTES
-            empty!(_WEIGHTS_CACHE)
-            _WEIGHTS_CACHE_BYTES[] = 0
+        return nothing
+    end
+    cached !== nothing && return cached::Vector{RT}
+
+    # Build weights outside `_WEIGHTS_CACHE_LOCK` so concurrent threads are not blocked.
+    w = _build_host_innerweights(W, RT, n)
+    wbytes = sizeof(w)
+    wbytes > _WEIGHTS_CACHE_MAX_BYTES && return w
+
+    return lock(_WEIGHTS_CACHE_LOCK) do
+        existing = get(_WEIGHTS_CACHE, key, nothing)
+        if existing !== nothing
+            val = existing.val
+            if val isa Vector{RT} && length(val) == n
+                _weights_lru_touch_locked!(existing)
+                return val
+            end
+            _weights_lru_detach_locked!(existing)
+            delete!(_WEIGHTS_CACHE, key)
+            _WEIGHTS_CACHE_BYTES[] -= existing.bytes
         end
-        if wbytes <= _WEIGHTS_CACHE_MAX_BYTES
-            _WEIGHTS_CACHE[key] = w
-            _WEIGHTS_CACHE_BYTES[] += wbytes
-        end
+        _weights_lru_evict_locked!(_WEIGHTS_CACHE_MAX - 1, _WEIGHTS_CACHE_MAX_BYTES - wbytes)
+        node = _WeightsCacheNode(key, w, wbytes, nothing, nothing)
+        _WEIGHTS_CACHE[key] = node
+        _weights_lru_push_front_locked!(node)
+        _WEIGHTS_CACHE_BYTES[] += wbytes
         return w
     end
 end

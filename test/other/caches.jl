@@ -99,6 +99,24 @@ MemoizationKit.@cached unrelated_cache(x) = [x]
             @test MemoizationKit.default_cache_settings(f) ===
                 (; measure = "bytes", maxsize = TensorKit.DEVICE_TREE_CACHE_MAX_BYTES[])
         end
+        # `set_device_cache_bytes!` updates default & rejects negative values
+        orig_dev_bytes = TensorKit.DEVICE_TREE_CACHE_MAX_BYTES[]
+        try
+            @test_throws ArgumentError TensorKit.set_device_cache_bytes!(-1)
+            @test TensorKit.set_device_cache_bytes!(128 * 1024 * 1024) == 128 * 1024 * 1024
+            @test TensorKit.DEVICE_TREE_CACHE_MAX_BYTES[] == 128 * 1024 * 1024
+            @test MemoizationKit.default_cache_settings(TensorKit.device_treebraider) ===
+                (; measure = "bytes", maxsize = 128 * 1024 * 1024)
+            @static if VERSION >= v"1.11.0-DEV.469"
+                @test Base.ispublic(TensorKit, :set_device_cache_bytes!)
+            end
+            # `gemm` keyword on `cache_bytes` is accepted on CPU (returns 0 without CUDA)
+            @test TensorKit.cache_bytes(; gemm = true) == TensorKit.cache_bytes(; gemm = false)
+            @test TensorKit.cache_bytes(; device_only = true, gemm = true) ==
+                TensorKit.cache_bytes(; device_only = true, gemm = false)
+        finally
+            TensorKit.set_device_cache_bytes!(orig_dev_bytes)
+        end
         @test unrelated_cache(1) === retained
     finally
         MemoizationKit.empty_caches!(unrelated_cache)

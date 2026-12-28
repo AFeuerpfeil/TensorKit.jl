@@ -411,5 +411,22 @@ const KrylovKitExt = Base.get_extension(TensorKit, :TensorKitKrylovKitExt)
         @test isempty(errors)
         @test TensorKit.empty_caches!(; weights_only = true) === nothing
         @test TensorKit.cache_bytes(; weights_only = true) == 0
+
+        # LRU eviction (evicts oldest single entry instead of cliff `empty!`)
+        cap = KrylovKitExt._WEIGHTS_CACHE_MAX
+        spaces = [let Vd = SU2Space(0 => 1, 1 // 2 => d); Vd ← Vd end for d in 1:(cap + 2)]
+        for W in spaces[1:cap]
+            KrylovKit.innerweights(TensorMap(zeros(Float64, dim(W)), W))
+        end
+        @test length(KrylovKitExt._WEIGHTS_CACHE) == cap
+        # Touch spaces[1] so spaces[2] becomes the LRU entry
+        KrylovKit.innerweights(TensorMap(zeros(Float64, dim(spaces[1])), spaces[1]))
+        # Insert one more: only spaces[2] should be evicted, not the whole cache
+        KrylovKit.innerweights(TensorMap(zeros(Float64, dim(spaces[cap + 1])), spaces[cap + 1]))
+        @test length(KrylovKitExt._WEIGHTS_CACHE) == cap
+        @test haskey(KrylovKitExt._WEIGHTS_CACHE, (spaces[1], Float64))
+        @test !haskey(KrylovKitExt._WEIGHTS_CACHE, (spaces[2], Float64))
+        @test haskey(KrylovKitExt._WEIGHTS_CACHE, (spaces[cap + 1], Float64))
+        TensorKit.empty_caches!(; weights_only = true)
     end
 end

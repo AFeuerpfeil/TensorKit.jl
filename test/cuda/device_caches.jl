@@ -160,7 +160,31 @@ end
         @test isempty(braid_cache)
         @test Array(braid(t_gpu, p, (1, 2, 3, 4)).data) == ref_braid
         @test isempty(braid_cache)
+
+        # `set_device_cache_bytes!` updates both default and already-instantiated caches
+        TensorKit.set_device_cache_bytes!(512 * 1024 * 1024)
+        braid(t_gpu, p, (1, 2, 3, 4))
+        @test !isempty(braid_cache)
+        TensorKit.set_device_cache_bytes!(0)
+        @test TensorKit.DEVICE_TREE_CACHE_MAX_BYTES[] == 0
+        @test isempty(braid_cache)
+        @test TensorKit.cache_bytes(; device_only = true) == 0
+
+        # `cache_bytes()` includes grouped-GEMM device buffers by default (opt out via `gemm = false`)
+        TensorKit._reclaim_gpu_gemm_caches!(; include_pinned = true)
+        @test TensorKit.cache_bytes(; device_only = true, gemm = true) == 0
+        Vm = U1Space(0 => 8, 1 => 6)
+        dA = cuRAND.randn(Float32, Vm ← Vm)
+        dB = cuRAND.randn(Float32, Vm ← Vm)
+        dC = cuRAND.randn(Float32, Vm ← Vm)
+        mul!(dC, dA, dB)
+        gb = TensorKit.cache_bytes(; device_only = true, gemm = true)
+        @test gb > 0
+        @test TensorKit.cache_bytes() == TensorKit.cache_bytes(; gemm = false) + gb
+        TensorKit._reclaim_gpu_gemm_caches!(; include_pinned = true)
+        @test TensorKit.cache_bytes(; device_only = true, gemm = true) == 0
     finally
+        TensorKit.set_device_cache_bytes!(TensorKit.DEFAULT_DEVICE_TREE_CACHE_BYTES)
         _restore_device_caches!()
     end
 end
