@@ -144,11 +144,7 @@ mutable struct _GemmScalarEntry
     last_used::UInt64
 end
 
-# Preserve `.in_flight` compatibility (returns `Int`) while storing `Threads.Atomic{Int}` in `_in_flight`.
-@inline function Base.getproperty(e::Union{_GemmPlan, _GemmPtrScratch}, s::Symbol)
-    s === :in_flight && return getfield(e, :_in_flight)[]
-    return getfield(e, s)
-end
+# Remove `Base.getproperty` override on `_GemmPlan` / `_GemmPtrScratch`: use `_in_flight_count(e)`.
 
 const _TK_GEMM_LOCK = ReentrantLock()
 const _TK_GEMM_LRU_TICK = Ref(UInt64(0))
@@ -246,6 +242,10 @@ end
 
 # Track whether a plan has only been used on a single stream so eviction can use
 # `CUDA.synchronize(stream)` instead of `CUDA.device_synchronize()`.
+# NOTE: If the previous owner stream `WeakRef` has been GC'd or invalidated,
+# `cuStreamDestroy` may have returned while queued kernels are still running —
+# conservatively escalate to `multi_stream = true` so eviction performs a full
+# context sync before freeing cached device buffers.
 @inline function _record_plan_stream_locked!(p::_GemmPlan, st::CUDA.CuStream)::Nothing
     p.multi_stream && return nothing
     os = p.owner_stream
@@ -253,8 +253,9 @@ end
         p.owner_stream = WeakRef(st)
     else
         prev = os.value
-        if prev === nothing || (prev isa CUDA.CuStream && !CUDA.CUDACore.isvalid(prev))
-            p.owner_stream = WeakRef(st)
+        if prev === nothing || (prev isa CUDA.CuStream && !_cu_stream_isvalid(prev))
+            p.multi_stream = true
+            p.owner_stream = nothing
         elseif prev !== st
             p.multi_stream = true
             p.owner_stream = nothing
@@ -263,23 +264,37 @@ end
     return nothing
 end
 
-# Task-local (ctx, stream) ID cache keyed by object identity to avoid SpinLock/driver overhead on hot path.
+# Per-thread (ctx, stream) ID cache validated by current Task to avoid both SpinLock/driver
+# overhead on hot paths AND `task_local_storage()` IdDict allocation for short-lived tasks
+# (e.g. OhMyThreads chunks). Falls back to allocating a fresh struct when accessed from a
+# different thread or when `threadid()` exceeds the preallocated table.
 mutable struct _TaskCtxStreamCache
+    task::Union{Nothing, Task}
     ctx_ref::WeakRef
     cid::UInt
     st_ref::WeakRef
     sid::UInt64
-    _TaskCtxStreamCache() = new(WeakRef(nothing), UInt(0), WeakRef(nothing), UInt64(0))
+    _TaskCtxStreamCache() = new(nothing, WeakRef(nothing), UInt(0), WeakRef(nothing), UInt64(0))
 end
-const _TLS_CTX_STREAM_KEY = :_TENSORKIT_GEMM_CTX_STREAM_CACHE
+const _MAX_THREAD_CTX_STREAM_SLOTS = max(Threads.maxthreadid(), 256)
+const _THREAD_CTX_STREAM_CACHE = [_TaskCtxStreamCache() for _ in 1:_MAX_THREAD_CTX_STREAM_SLOTS]
+
 @inline function _get_tls_ctx_stream()::_TaskCtxStreamCache
-    tls = task_local_storage()
-    c = get(tls, _TLS_CTX_STREAM_KEY, nothing)
-    if c isa _TaskCtxStreamCache
+    tid = Threads.threadid()
+    t = current_task()
+    if 1 <= tid <= length(_THREAD_CTX_STREAM_CACHE)
+        @inbounds c = _THREAD_CTX_STREAM_CACHE[tid]
+        if c.task !== t
+            c.task = t
+            c.ctx_ref = WeakRef(nothing)
+            c.cid = UInt(0)
+            c.st_ref = WeakRef(nothing)
+            c.sid = UInt64(0)
+        end
         return c
     end
     c = _TaskCtxStreamCache()
-    tls[_TLS_CTX_STREAM_KEY] = c
+    c.task = t
     return c
 end
 
@@ -293,7 +308,7 @@ end
     if c.cid != UInt(0) && c.ctx_ref.value === ctx
         return c.cid
     end
-    cid = UInt(Base.unsafe_convert(CUDA.CUDACore.CUcontext, ctx))
+    cid = UInt(Base.unsafe_convert(_CUcontext, ctx))
     if cid != UInt(0)
         c.ctx_ref = WeakRef(ctx)
         c.cid = cid
@@ -302,13 +317,10 @@ end
 end
 const _gemm_ctx_id = TensorKit.gemm_ctx_id
 @inline _cuda_ctx_id()::UInt = TensorKit.gemm_ctx_id(_cuda_ctx())
-@inline function TensorKit.cuda_ctx_isvalid(ctx::CUDA.CuContext)::Bool
-    cc = CUDA.CUDACore
-    return isdefined(cc, :isvalid) ? cc.isvalid(ctx) : true
-end
+@inline TensorKit.cuda_ctx_isvalid(ctx::CUDA.CuContext)::Bool = _cu_ctx_isvalid(ctx)
 const _cuda_ctx_isvalid = TensorKit.cuda_ctx_isvalid
-@inline TensorKit.is_gemm_capturing(st::CUDA.CuStream)::Bool = CUDA.CUDACore.is_capturing(st)
-@inline _is_gemm_capturing()::Bool = CUDA.CUDACore.is_capturing()
+@inline TensorKit.is_gemm_capturing(st::CUDA.CuStream)::Bool = CUDA.is_capturing(st)
+@inline _is_gemm_capturing()::Bool = CUDA.is_capturing()
 
 function TensorKit.gemm_stream_id(st::CUDA.CuStream)::UInt64
     tls_c = _get_tls_ctx_stream()
@@ -325,12 +337,10 @@ function TensorKit.gemm_stream_id(st::CUDA.CuStream)::UInt64
         tls_c.sid = cached
         return cached
     end
-    CUDA.CUDACore.isvalid(st) || return UInt64(0)
+    _cu_stream_isvalid(st) || return UInt64(0)
     # Never invoke cuStreamGetId during active capture (it invalidates CUDA stream capture).
-    CUDA.CUDACore.is_capturing(st) && return UInt64(0)
-    uid = isdefined(CUDA.CUDACore, :unique_id) ?
-        UInt64(CUDA.CUDACore.unique_id(st)) :
-        UInt64(Base.unsafe_convert(CUDA.CUDACore.CUstream, st))
+    CUDA.is_capturing(st) && return UInt64(0)
+    uid = _cu_stream_unique_id(st)
     uid == UInt64(0) && return UInt64(0)
     lock(_TK_STREAM_ID_LOCK) do
         if length(_TK_STREAM_IDS) > 64
@@ -359,17 +369,17 @@ const _gemm_device_id = TensorKit.gemm_device_id
 @inline _gemm_compute_type(::Type{T}) where {T <: Union{Float64, ComplexF64}} = CUDA.cuBLAS.CUBLAS_COMPUTE_64F
 @inline _is_common_gemm_scalar(v) = iszero(v) || v == one(v) || v == convert(typeof(v), -1)
 
-@inline TensorKit.raw_cu_ptr(a::CuArray{T}) where {T} = convert(CuPtr{T}, a.data[].mem) + a.offset
-@inline TensorKit.raw_cu_ptr(r::CUDA.CUDACore.CuRefValue{T}) where {T} = convert(CuPtr{T}, r.buf.mem)
+@inline TensorKit.raw_cu_ptr(a::CuArray{T}) where {T} = _cu_raw_ptr(a)
+@inline TensorKit.raw_cu_ptr(r::_CuRefValue{T}) where {T} = _cu_raw_ptr(r)
 const _raw_cu_ptr = TensorKit.raw_cu_ptr
 
 @inline function _drain_retired_streams!()::Nothing
-    CUDA.functional() && !_is_gemm_capturing() && isdefined(CUDA.CUDACore, :drain_retired) && CUDA.CUDACore.drain_retired()
+    CUDA.functional() && !_is_gemm_capturing() && _cu_drain_retired!()
     return nothing
 end
 
 @inline TensorKit.is_stream_live(wr::WeakRef)::Bool =
-    (s = wr.value) isa CUDA.CuStream && CUDA.CUDACore.isvalid(s)
+    (s = wr.value) isa CUDA.CuStream && _cu_stream_isvalid(s)
 const _is_stream_live = TensorKit.is_stream_live
 const _is_stream_entry_live_other = TensorKit.is_stream_entry_live_other
 
@@ -395,7 +405,13 @@ function _is_entry_pinned(e::Union{_GemmPlan, _GemmScalarEntry})::Bool
     return false
 end
 
-@inline _is_entry_busy(e::Union{_GemmPlan, _GemmPtrScratch})::Bool = getfield(e, :_in_flight)[] > 0
+@inline function TensorKit.gemm_in_flight_count(e::Union{_GemmPlan, _GemmPtrScratch})::Int
+    return getfield(e, :_in_flight)[]
+end
+@inline function _in_flight_count(e::Union{_GemmPlan, _GemmPtrScratch})::Int
+    return TensorKit.gemm_in_flight_count(e)
+end
+@inline _is_entry_busy(e::Union{_GemmPlan, _GemmPtrScratch})::Bool = _in_flight_count(e) > 0
 @inline _is_entry_busy(::Any)::Bool = false
 
 @inline function _atomic_inc_in_flight!(e::Union{_GemmPlan, _GemmPtrScratch})::Nothing
@@ -452,13 +468,13 @@ function _get_alloc_stream(ctx::CUDA.CuContext)::CUDA.CuStream
     return lock(_TK_ALLOC_STREAM_LOCK) do
         entry = get(_TK_ALLOC_STREAMS, cid, nothing)
         if entry !== nothing && entry[1] == ctx &&
-                CUDA.CUDACore.isvalid(entry[1]) && CUDA.CUDACore.isvalid(entry[2])
+                _cu_ctx_isvalid(entry[1]) && _cu_stream_isvalid(entry[2])
             return entry[2]
         end
-        filter!(p -> CUDA.CUDACore.isvalid(p.second[1]) && CUDA.CUDACore.isvalid(p.second[2]), _TK_ALLOC_STREAMS)
+        filter!(p -> _cu_ctx_isvalid(p.second[1]) && _cu_stream_isvalid(p.second[2]), _TK_ALLOC_STREAMS)
         s = _cuda_ctx() == ctx ?
             CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING) :
-            CUDA.CUDACore.context!(() -> CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING), ctx)
+            CUDA.context!(() -> CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING), ctx)
         _TK_ALLOC_STREAMS[cid] = (ctx, s)
         return s
     end
@@ -497,7 +513,7 @@ function TensorKit.ensure_gemm_scalars_seeded!(ctx::CUDA.CuContext, ::Type{T})::
         for i in 1:3
             k = (cid, T, vals[i])
             existing = get(_TK_GEMM_SCALAR_REFS, k, nothing)
-            if existing === nothing || !CUDA.CUDACore.isvalid(existing.ctx)
+            if existing === nothing || !_cu_ctx_isvalid(existing.ctx)
                 existing === nothing || _lru_remove_locked!(_TK_GEMM_SCALAR_LRU, existing)
                 se = _GemmScalarEntry(ctx, refs[i], false, nothing, _next_gemm_tick_locked!())
                 _TK_GEMM_SCALAR_REFS[k] = se
@@ -521,7 +537,7 @@ function TensorKit.gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where
     sid = _gemm_stream_id(st)
     hit = lock(_TK_GEMM_LOCK) do
         e = get(_TK_GEMM_SCALAR_REFS, key, nothing)
-        if e !== nothing && CUDA.CUDACore.isvalid(e.ctx)
+        if e !== nothing && _cu_ctx_isvalid(e.ctx)
             e.last_used = _next_gemm_tick_locked!()
             _lru_touch_locked!(_TK_GEMM_SCALAR_LRU, key, e)
             capturing && _pin_shared_entry_locked!(e, st, sid)
@@ -538,7 +554,7 @@ function TensorKit.gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where
     _ensure_gemm_scalars_seeded!(ctx, T)
     hit2 = lock(_TK_GEMM_LOCK) do
         e = get(_TK_GEMM_SCALAR_REFS, key, nothing)
-        if e !== nothing && CUDA.CUDACore.isvalid(e.ctx)
+        if e !== nothing && _cu_ctx_isvalid(e.ctx)
             e.last_used = _next_gemm_tick_locked!()
             _lru_touch_locked!(_TK_GEMM_SCALAR_LRU, key, e)
             return e.ref
@@ -550,7 +566,7 @@ function TensorKit.gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where
     res, victims, dead_gr = lock(_TK_GEMM_LOCK) do
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_TK_GEMM_SCALAR_REFS, key, nothing)
-        if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
+        if existing !== nothing && _cu_ctx_isvalid(existing.ctx)
             existing.last_used = _next_gemm_tick_locked!()
             _lru_touch_locked!(_TK_GEMM_SCALAR_LRU, key, existing)
             return (existing.ref, nothing, dgr)
@@ -585,7 +601,7 @@ function TensorKit.get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = f
     key = (_gemm_ctx_id(ctx), sid)
     hit = lock(_TK_GEMM_LOCK) do
         ps = get(_TK_GEMM_PTR_SCRATCH, key, nothing)
-        if ps !== nothing && CUDA.CUDACore.isvalid(ps.ctx) && length(ps.ptrA) >= nl
+        if ps !== nothing && _cu_ctx_isvalid(ps.ctx) && length(ps.ptrA) >= nl
             ps.last_used = _next_gemm_tick_locked!()
             ps.owner_stream = WeakRef(st)
             _lru_touch_locked!(_TK_GEMM_PTR_LRU, key, ps)
@@ -617,7 +633,7 @@ function TensorKit.get_ptr_scratch(ctx::CUDA.CuContext, nl::Int; lease::Bool = f
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_TK_GEMM_PTR_SCRATCH, key, nothing)
         rep = nothing
-        if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
+        if existing !== nothing && _cu_ctx_isvalid(existing.ctx)
             if length(existing.ptrA) >= nl
                 existing.last_used = _next_gemm_tick_locked!()
                 existing.owner_stream = WeakRef(st)
@@ -671,7 +687,7 @@ function TensorKit.lookup_gemm_plan(
     )::Union{Nothing, _GemmPlan}
     return lock(_TK_GEMM_LOCK) do
         p = get(_TK_GEMM_CACHE, key, nothing)
-        if p !== nothing && CUDA.CUDACore.isvalid(p.ctx)
+        if p !== nothing && _cu_ctx_isvalid(p.ctx)
             p.last_used = _next_gemm_tick_locked!()
             _record_plan_stream_locked!(p, st)
             _lru_touch_locked!(_TK_GEMM_PLAN_LRU, key, p)
@@ -697,7 +713,7 @@ function TensorKit.cache_gemm_plan!(key, plan::_GemmPlan; lease::Bool = false)::
     res, evicted, discard, dead_gr = lock(_TK_GEMM_LOCK) do
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_TK_GEMM_CACHE, key, nothing)
-        if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
+        if existing !== nothing && _cu_ctx_isvalid(existing.ctx)
             existing.last_used = _next_gemm_tick_locked!()
             st === nothing || _record_plan_stream_locked!(existing, st)
             _lru_touch_locked!(_TK_GEMM_PLAN_LRU, key, existing)
@@ -729,16 +745,16 @@ const _cache_gemm_plan! = TensorKit.cache_gemm_plan!
 # -----------------------------------------------------------------------------
 
 function TensorKit.with_valid_ctx(f::F, ctx::CUDA.CuContext) where {F}
-    CUDA.CUDACore.isvalid(ctx) || return nothing
+    _cu_ctx_isvalid(ctx) || return nothing
     _cuda_ctx() == ctx && return f()
-    return CUDA.CUDACore.context!(f, ctx)
+    return CUDA.context!(f, ctx)
 end
 const _with_valid_ctx = TensorKit.with_valid_ctx
 
 function TensorKit.collect_valid_ctxs!(ctxs::Vector{CUDA.CuContext}, entries)::Nothing
     for e in entries
         ctx = e.ctx
-        if CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs)
+        if _cu_ctx_isvalid(ctx) && !any(c -> c == ctx, ctxs)
             push!(ctxs, ctx)
         end
     end
@@ -747,9 +763,9 @@ end
 const _collect_valid_ctxs! = TensorKit.collect_valid_ctxs!
 
 function TensorKit.sync_context!(ctx::CUDA.CuContext)::Bool
-    (CUDA.functional() && CUDA.CUDACore.isvalid(ctx)) || return false
+    (CUDA.functional() && _cu_ctx_isvalid(ctx)) || return false
     res = _with_valid_ctx(ctx) do
-        CUDA.CUDACore.is_capturing() && return false
+        CUDA.is_capturing() && return false
         CUDA.device_synchronize()
         return true
     end
@@ -767,7 +783,10 @@ function _safe_unsafe_free!(v)::Nothing
     return nothing
 end
 @inline TensorKit.safe_unsafe_free!(v::CUDA.AnyCuArray)::Nothing = _safe_unsafe_free!(v)
-@inline TensorKit.safe_unsafe_free!(v::CUDA.CUDACore.CuRefValue)::Nothing = _safe_unsafe_free!(v)
+@inline function TensorKit.safe_unsafe_free!(v::_CuRefValue)::Nothing
+    return _cu_unsafe_free_ref!(v)
+end
+@inline _safe_unsafe_free!(v::_CuRefValue)::Nothing = _cu_unsafe_free_ref!(v)
 
 function TensorKit.free_gemm_plan!(p::_GemmPlan)::Nothing
     _with_valid_ctx(p.ctx) do
@@ -805,22 +824,22 @@ function _defer_valid_victims!(;
     lock(_TK_GEMM_LOCK) do
         if plans !== nothing
             for p in plans
-                CUDA.CUDACore.isvalid(p.ctx) && push!(_DEFERRED_GEMM_VICTIMS, p)
+                _cu_ctx_isvalid(p.ctx) && push!(_DEFERRED_GEMM_VICTIMS, p)
             end
         end
         if ptrs !== nothing
             for ps in ptrs
-                CUDA.CUDACore.isvalid(ps.ctx) && push!(_DEFERRED_GEMM_VICTIMS, ps)
+                _cu_ctx_isvalid(ps.ctx) && push!(_DEFERRED_GEMM_VICTIMS, ps)
             end
         end
         if scalars !== nothing
             for sc in scalars
-                CUDA.CUDACore.isvalid(sc.ctx) && push!(_DEFERRED_GEMM_VICTIMS, sc)
+                _cu_ctx_isvalid(sc.ctx) && push!(_DEFERRED_GEMM_VICTIMS, sc)
             end
         end
         if graph_refs !== nothing
             for gr in graph_refs
-                CUDA.CUDACore.isvalid(gr[1]) && push!(_DEFERRED_GEMM_VICTIMS, gr)
+                _cu_ctx_isvalid(gr[1]) && push!(_DEFERRED_GEMM_VICTIMS, gr)
             end
         end
     end
@@ -828,10 +847,13 @@ function _defer_valid_victims!(;
 end
 
 function _sync_stream!(ctx::CUDA.CuContext, st::CUDA.CuStream)::Bool
-    (CUDA.functional() && CUDA.CUDACore.isvalid(ctx)) || return false
-    CUDA.CUDACore.isvalid(st) || return true # destroyed stream already finished
+    (CUDA.functional() && _cu_ctx_isvalid(ctx)) || return false
+    # `cuStreamDestroy` can return while queued kernels are still running, so an
+    # invalid/destroyed stream must fall back to a full context sync rather than
+    # being treated as already finished.
+    _cu_stream_isvalid(st) || return _sync_context!(ctx)
     res = _with_valid_ctx(ctx) do
-        CUDA.CUDACore.is_capturing(st) && return false
+        CUDA.is_capturing(st) && return false
         CUDA.synchronize(st)
         return true
     end
@@ -855,29 +877,33 @@ function _sync_and_free_gemm_victims!(;
         return nothing
     end
     # Prefer stream-scoped sync for single-stream plans and ptr scratch entries;
-    # fall back to context-wide sync only for multi-stream plans, scalars, or graph refs.
+    # fall back to context-wide sync for multi-stream plans, dead/GC'd/invalid owner
+    # streams (`cuStreamDestroy` may return while kernels are still running), scalars,
+    # or graph refs.
     full_ctxs = CUDA.CuContext[]
     streams_to_sync = Tuple{CUDA.CuContext, CUDA.CuStream}[]
     @inline function _add_full_ctx!(ctx::CUDA.CuContext)
-        if CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, full_ctxs)
+        if _cu_ctx_isvalid(ctx) && !any(c -> c == ctx, full_ctxs)
             push!(full_ctxs, ctx)
         end
     end
     @inline function _add_stream!(ctx::CUDA.CuContext, st::CUDA.CuStream)
-        if CUDA.CUDACore.isvalid(ctx) && CUDA.CUDACore.isvalid(st) &&
+        if _cu_ctx_isvalid(ctx) && _cu_stream_isvalid(st) &&
                 !any(p -> p[1] == ctx && p[2] === st, streams_to_sync)
             push!(streams_to_sync, (ctx, st))
         end
     end
     if has_p
         for p in plans
-            CUDA.CUDACore.isvalid(p.ctx) || continue
+            _cu_ctx_isvalid(p.ctx) || continue
             if !p.multi_stream && p.owner_stream !== nothing
                 st = p.owner_stream.value
-                if st isa CUDA.CuStream && CUDA.CUDACore.isvalid(st)
+                if st isa CUDA.CuStream && _cu_stream_isvalid(st)
                     _add_stream!(p.ctx, st)
+                else
+                    # Dead/GC'd or destroyed stream: kernels may still be running.
+                    _add_full_ctx!(p.ctx)
                 end
-                # If `st` is GC'd/invalid, its work has already retired; no sync needed.
             elseif p.multi_stream
                 _add_full_ctx!(p.ctx)
             end
@@ -886,11 +912,14 @@ function _sync_and_free_gemm_victims!(;
     end
     if has_s
         for ps in ptrs
-            CUDA.CUDACore.isvalid(ps.ctx) || continue
+            _cu_ctx_isvalid(ps.ctx) || continue
             if ps.owner_stream !== nothing
                 st = ps.owner_stream.value
-                if st isa CUDA.CuStream && CUDA.CUDACore.isvalid(st)
+                if st isa CUDA.CuStream && _cu_stream_isvalid(st)
                     _add_stream!(ps.ctx, st)
+                else
+                    # Dead/GC'd or destroyed stream: kernels may still be running.
+                    _add_full_ctx!(ps.ctx)
                 end
             else
                 _add_full_ctx!(ps.ctx)
@@ -920,7 +949,7 @@ function _sync_and_free_gemm_victims!(;
         os = p.owner_stream
         os === nothing && return true
         st = os.value
-        (st isa CUDA.CuStream && CUDA.CUDACore.isvalid(st)) || return true
+        (st isa CUDA.CuStream && _cu_stream_isvalid(st)) || return false
         return any(q -> q[1] == p.ctx && q[2] === st, synced_streams)
     end
     @inline function _is_ptr_synced(ps::_GemmPtrScratch)::Bool
@@ -928,7 +957,7 @@ function _sync_and_free_gemm_victims!(;
         os = ps.owner_stream
         os === nothing && return false
         st = os.value
-        (st isa CUDA.CuStream && CUDA.CUDACore.isvalid(st)) || return true
+        (st isa CUDA.CuStream && _cu_stream_isvalid(st)) || return false
         return any(q -> q[1] == ps.ctx && q[2] === st, synced_streams)
     end
     free_p = has_p ? _GemmPlan[] : nothing
@@ -937,7 +966,7 @@ function _sync_and_free_gemm_victims!(;
     lock(_TK_GEMM_LOCK) do
         if has_p
             for p in plans
-                CUDA.CUDACore.isvalid(p.ctx) || continue
+                _cu_ctx_isvalid(p.ctx) || continue
                 if _is_plan_synced(p) && !_is_entry_busy(p)
                     push!(free_p, p)
                 else
@@ -947,7 +976,7 @@ function _sync_and_free_gemm_victims!(;
         end
         if has_s
             for ps in ptrs
-                CUDA.CUDACore.isvalid(ps.ctx) || continue
+                _cu_ctx_isvalid(ps.ctx) || continue
                 if _is_ptr_synced(ps) && !_is_entry_busy(ps)
                     push!(free_s, ps)
                 else
@@ -957,13 +986,13 @@ function _sync_and_free_gemm_victims!(;
         end
         if has_sc
             for sc in scalars
-                CUDA.CUDACore.isvalid(sc.ctx) || continue
+                _cu_ctx_isvalid(sc.ctx) || continue
                 any(c -> c == sc.ctx, synced_ctxs) || push!(_DEFERRED_GEMM_VICTIMS, sc)
             end
         end
         if has_gr
             for gr in graph_refs
-                CUDA.CUDACore.isvalid(gr[1]) || continue
+                _cu_ctx_isvalid(gr[1]) || continue
                 if any(c -> c == gr[1], synced_ctxs)
                     push!(free_gr, gr)
                 else
@@ -992,20 +1021,20 @@ end
 
 function _prune_dead_gemm_caches_locked!()::Union{Nothing, Vector{Tuple{CUDA.CuContext, Any}}}
     for (k, p) in collect(_TK_GEMM_CACHE)
-        if !CUDA.CUDACore.isvalid(p.ctx)
+        if !_cu_ctx_isvalid(p.ctx)
             delete!(_TK_GEMM_CACHE, k)
             _lru_remove_locked!(_TK_GEMM_PLAN_LRU, p)
         end
     end
     for (k, ps) in collect(_TK_GEMM_PTR_SCRATCH)
-        if !CUDA.CUDACore.isvalid(ps.ctx)
+        if !_cu_ctx_isvalid(ps.ctx)
             delete!(_TK_GEMM_PTR_SCRATCH, k)
             _lru_remove_locked!(_TK_GEMM_PTR_LRU, ps)
         end
     end
     dead_cids = nothing
     for (k, e) in collect(_TK_GEMM_SCALAR_REFS)
-        if !CUDA.CUDACore.isvalid(e.ctx)
+        if !_cu_ctx_isvalid(e.ctx)
             delete!(_TK_GEMM_SCALAR_REFS, k)
             _lru_remove_locked!(_TK_GEMM_SCALAR_LRU, e)
             dead_cids === nothing && (dead_cids = Set{UInt}())
@@ -1016,7 +1045,7 @@ function _prune_dead_gemm_caches_locked!()::Union{Nothing, Vector{Tuple{CUDA.CuC
     dead_graph_refs = nothing
     capturing = CUDA.functional() && _is_gemm_capturing()
     for (cid, (ctx, refs)) in collect(_GRAPH_PINNED_REFS)
-        if !CUDA.CUDACore.isvalid(ctx)
+        if !_cu_ctx_isvalid(ctx)
             delete!(_GRAPH_PINNED_REFS, cid)
         elseif !capturing
             keep = Tuple{UInt64, Union{Nothing, WeakRef}, Any}[]
@@ -1035,7 +1064,7 @@ function _prune_dead_gemm_caches_locked!()::Union{Nothing, Vector{Tuple{CUDA.CuC
             end
         end
     end
-    filter!(v -> CUDA.CUDACore.isvalid(_victim_ctx(v)), _DEFERRED_GEMM_VICTIMS)
+    filter!(v -> _cu_ctx_isvalid(_victim_ctx(v)), _DEFERRED_GEMM_VICTIMS)
     return dead_graph_refs
 end
 
@@ -1134,7 +1163,7 @@ function _unpin_gemm_graph_stream!(sid::UInt64, stream::Union{Nothing, CUDA.CuSt
             for item in refs
                 if _is_stream_entry_live_other(item[1], item[2], sid, stream)
                     push!(keep, item)
-                elseif CUDA.CUDACore.isvalid(ctx)
+                elseif _cu_ctx_isvalid(ctx)
                     gr_out === nothing && (gr_out = Tuple{CUDA.CuContext, Any}[])
                     push!(gr_out, (ctx, item[3]))
                 end
@@ -1258,7 +1287,7 @@ end
 
 @inline _cu_vec_bytes(v)::Int = v === nothing ? 0 : sizeof(v)
 @inline function _cu_ref_bytes(r)::Int
-    r isa CUDA.CUDACore.CuRefValue && return sizeof(eltype(r))
+    r isa _CuRefValue && return sizeof(eltype(r))
     return 0
 end
 function _gemm_plan_bytes(p::_GemmPlan)::Int

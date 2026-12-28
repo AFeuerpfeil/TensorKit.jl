@@ -18,6 +18,7 @@ using TensorKit: MatrixAlgebraKit
 
 using Random
 
+include("cuda_compat.jl")
 include("cutensormap.jl")
 include("grouped_gemm_cache.jl")
 include("grouped_gemm.jl")

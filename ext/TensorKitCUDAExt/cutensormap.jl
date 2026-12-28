@@ -127,10 +127,8 @@ TensorKit.promote_storage_rule(::Type{<:CuArray{T, N}}, ::Type{<:CuArray{T, N}})
     # non-empty, starts at offset 0, spans its full backing allocation, and is the sole
     # owner (`rc == 1`). Never frees derived/offset views (e.g. `StridedBasis` columns,
     # `CUDABufferAllocator` slices) or aliased buffers.
-    # Relies on CUDACore/GPUArrays internals (`d.offset`, `d.maxsize`, `d.data.freed`,
-    # `d.data.rc.count`).
-    if !d.data.freed && sizeof(d) > 0 && d.offset == 0 &&
-            sizeof(d) == d.maxsize && d.data.rc.count[] == 1
+    # Private `CuArray`/`DataRef` accesses are centralized in `cuda_compat.jl`.
+    if _cu_is_owned_fullspan(d)
         _safe_unsafe_free!(d)
     end
     return nothing
@@ -139,8 +137,7 @@ end
 @inline function TensorKit._release_derived_storage!(d::CuVector)
     # Release only derived views sharing a backing `DataRef` (e.g. `StridedBasis` column
     # views); never free an independently owned full-span vector (`rc == 1`).
-    if !d.data.freed && sizeof(d) > 0 &&
-            (d.offset != 0 || sizeof(d) < d.maxsize || d.data.rc.count[] > 1)
+    if _cu_is_derived_view(d)
         _safe_unsafe_free!(d)
     end
     return nothing

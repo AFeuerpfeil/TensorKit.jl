@@ -79,6 +79,47 @@ function TO.allocator_reset!(alloc::CUDATrackingAllocator, cp)
     return TO.allocator_reset!(alloc.inner, cp)
 end
 
+@timedtestset "TensorKitCUDAExt compat shim layout validation" begin
+    ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    @test ext !== nothing
+    a = CUDA.zeros(Float32, 8)
+    v = view(a, 1:4)
+    v_off = view(a, 3:6)
+    @test hasfield(typeof(a), :data)
+    @test hasfield(typeof(a), :offset)
+    @test hasfield(typeof(a), :maxsize)
+    d = getfield(a, :data)
+    @test hasfield(typeof(d), :freed)
+    @test hasfield(typeof(d), :rc)
+    rc = getfield(d, :rc)
+    @test hasfield(typeof(rc), :count)
+    @test hasfield(typeof(d[]), :mem)
+    @test ext._cu_offset(a) == 0
+    @test ext._cu_offset(v_off) == 2 * sizeof(Float32)
+    @test ext._cu_maxsize(a) == sizeof(a)
+    @test ext._cu_remaining_bytes(v_off) == 6 * sizeof(Float32)
+    @test !ext._cu_is_freed(a)
+    @test ext._cu_refcount(a) == 3
+    @test !ext._cu_is_owned_fullspan(a)
+    @test ext._cu_is_derived_view(v)
+    @test ext._cu_is_derived_view(v_off)
+    @test ext._cu_raw_ptr(a) == pointer(a)
+    @test ext._cu_raw_ptr(v_off) == pointer(v_off)
+    @test ext._cu_ctx_isvalid(CUDA.context())
+    @test ext._cu_stream_isvalid(CUDA.stream())
+    r = CUDA.CuRef{Float32}(1.0f0)
+    @test hasfield(typeof(r), :buf)
+    @test hasfield(typeof(getfield(r, :buf)), :mem)
+    @test ext._cu_raw_ptr(r) isa CuPtr{Float32}
+    # CUDA 6.6.0 does not define `CUDA.unsafe_free!(::CuRefValue)`; compat helper frees safely.
+    @test ext._safe_unsafe_free!(r) === nothing
+    CUDA.unsafe_free!(v)
+    CUDA.unsafe_free!(v_off)
+    @test ext._cu_is_owned_fullspan(a)
+    CUDA.unsafe_free!(a)
+    @test ext._cu_is_freed(a)
+end
+
 @timedtestset "CUDA allocator balance, exception safety, and AdjointTensorMap" begin
     using .TestSetup: VRepU₁, VfRepSU₂, Vfib
 

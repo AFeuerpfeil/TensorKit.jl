@@ -312,6 +312,14 @@ Release an in-flight lease on `plan`. No-op on CPU.
 @inline release_gemm_plan!(::AbstractGemmPlan)::Nothing = nothing
 
 """
+    gemm_in_flight_count(entry) -> Int
+
+Return the current atomic in-flight lease count for a GEMM plan or pointer-scratch entry,
+or `0` on CPU / unknown entries.
+"""
+@inline gemm_in_flight_count(::Any)::Int = 0
+
+"""
     free_gemm_plan!(plan::AbstractGemmPlan) -> Nothing
 
 Free device metadata buffers owned by an uncached `plan`. No-op on CPU.

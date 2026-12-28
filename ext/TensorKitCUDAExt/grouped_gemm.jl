@@ -159,10 +159,10 @@ end
 
 @inline function TensorKit.raw_device_vec(a::CuVector{T}) where {T}
     ptr = _raw_cu_ptr(a)
-    return CUDA.CuDeviceArray{T, 1, CUDA.CUDACore.AS.Global}(
-        reinterpret(Core.LLVMPtr{T, CUDA.CUDACore.AS.Global}, ptr),
+    return CUDA.CuDeviceArray{T, 1, CUDA.AS.Global}(
+        reinterpret(Core.LLVMPtr{T, CUDA.AS.Global}, ptr),
         size(a),
-        a.maxsize - a.offset,
+        _cu_remaining_bytes(a),
     )
 end
 const _raw_device_vec = TensorKit.raw_device_vec

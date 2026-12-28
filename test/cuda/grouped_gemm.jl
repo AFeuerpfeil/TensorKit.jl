@@ -590,16 +590,53 @@ _gg_beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
             TensorKit.blockstructure(ℂ^16 ← ℂ^16),
             false, false, Float32, ctx; lease = true,
         )
-        @test pl.in_flight == 1
+        @test CUDAExt._in_flight_count(pl) == 1
         TensorKit.empty_globalcaches!()
         @test length(CUDAExt._TK_GEMM_CACHE) == 1
         TensorKit._reclaim_gpu_gemm_caches!(; include_pinned = true)
         @test isempty(CUDAExt._TK_GEMM_CACHE)
         @test any(v -> v === pl, CUDAExt._DEFERRED_GEMM_VICTIMS)
         CUDAExt._release_gemm_plan!(pl)
-        @test pl.in_flight == 0
+        @test CUDAExt._in_flight_count(pl) == 0
         TensorKit.empty_globalcaches!()
         @test isempty(CUDAExt._DEFERRED_GEMM_VICTIMS)
+
+        # Dead/GC'd owner stream must escalate to multi_stream / full context sync
+        # rather than treating the stream as already finished (Goldfish #4).
+        pl_dead = CUDAExt._get_dense_mul_plan(
+            TensorKit.blockstructure(ℂ^8 ← ℂ^8),
+            TensorKit.blockstructure(ℂ^8 ← ℂ^8),
+            TensorKit.blockstructure(ℂ^8 ← ℂ^8),
+            false, false, Float32, ctx,
+        )
+        pl_dead.multi_stream = false
+        pl_dead.owner_stream = WeakRef(nothing)
+        CUDAExt._record_plan_stream_locked!(pl_dead, CUDA.stream())
+        @test pl_dead.multi_stream
+        @test pl_dead.owner_stream === nothing
+        # Eviction with a dead owner stream must still safely sync ctx and free the plan.
+        pl_dead.multi_stream = false
+        pl_dead.owner_stream = WeakRef(nothing)
+        CUDAExt._sync_and_free_gemm_victims!(; plans = [pl_dead])
+        @test pl_dead.small_descs === nothing || CUDAExt._cu_is_freed(pl_dead.small_descs) ||
+            pl_dead.large_descs === nothing || CUDAExt._cu_is_freed(pl_dead.large_descs) ||
+            pl_dead.zero_descs === nothing || CUDAExt._cu_is_freed(pl_dead.zero_descs) ||
+            !isempty(pl_dead.singles)
+
+        # Dead/GC'd pointer-scratch owner stream also falls back cleanly to context sync.
+        ps_dead = CUDAExt._get_ptr_scratch(ctx, 16)
+        ps_dead.owner_stream = WeakRef(nothing)
+        CUDAExt._sync_and_free_gemm_victims!(; ptrs = [ps_dead])
+        @test CUDAExt._cu_is_freed(ps_dead.ptrA)
+
+        # Per-thread (ctx, stream) cache avoids task_local_storage allocation on short-lived tasks (#17).
+        # Capture `st` on the parent task because CUDA.jl uses per-task default streams.
+        st_parent = CUDA.stream()
+        @test CUDAExt._gemm_ctx_id(ctx) != UInt(0)
+        @test CUDAExt._gemm_stream_id(st_parent) != UInt64(0)
+        t_res = fetch(@async (CUDAExt._gemm_ctx_id(ctx), CUDAExt._gemm_stream_id(st_parent)))
+        @test t_res[1] == CUDAExt._gemm_ctx_id(ctx)
+        @test t_res[2] == CUDAExt._gemm_stream_id(st_parent)
     end
 
     TensorKit._reclaim_gpu_gemm_caches!(; include_pinned = true)
