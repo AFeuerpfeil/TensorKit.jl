@@ -509,11 +509,10 @@ function Base.summary(io::IO, b::DenseBlocks)
     return nothing
 end
 
-@inline _blockview_releasable(::TensorMap) = true
+@inline _blockview_releasable(t::TensorMap) = _has_releasable_storage(t.data)
 
-@inline function _blockview(t::TensorMap, c::Sector)
+@inline function _blockview(t::TensorMap, c::Sector, bs = blockstructure(space(t)))
     sectortype(t) === typeof(c) || throw(SectorMismatch())
-    bs = blockstructure(space(t))
     found, token = gettoken(bs, c)
     if found
         (d₁, d₂), r = gettokenvalue(bs, token)
@@ -524,6 +523,14 @@ end
         return _make_block_mat(t.data, 1:(d₁ * d₂), (d₁, d₂))
     end
 end
+
+struct _DenseBlockViewHandle{T <: TensorMap, S}
+    t::T
+    bs::S
+end
+@inline _blockview_handle(t::TensorMap) = _DenseBlockViewHandle(t, blockstructure(space(t)))
+@inline _blockview_from_handle(h::_DenseBlockViewHandle, c::Sector) = _blockview(h.t, c, h.bs)
+@inline _handle_releasable(h::_DenseBlockViewHandle) = _has_releasable_storage(h.t.data)
 
 # Getting and setting the data at the subblock level
 # --------------------------------------------------

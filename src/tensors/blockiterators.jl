@@ -290,6 +290,26 @@ end
 @inline _all_same_sectors(s1, s2) = _same_sectors(s1, s2)
 @inline _all_same_sectors(s1, s2, rest...) = _same_sectors(s1, s2) && _all_same_sectors(s1, rest...)
 
+# Hoisted block-structure handle for `_foreachblock` so `TensorMap` / `DiagonalTensorMap` /
+# `AdjointTensorMap` / `SectorVector` do not re-fetch `blockstructure(space(t))` on every sector.
+@inline _blockview_handle(t) = t
+@inline _blockview_from_handle(t, c::Sector) = _blockview(t, c)
+@inline _handle_releasable(t) = _blockview_releasable(t)
+
+@inline _with_blockviews_h(f, c, acc::Tuple) = f(c, acc)
+@inline function _with_blockviews_h(f, c, acc::Tuple, h, rest...)
+    b = _blockview_from_handle(h, c)
+    if _handle_releasable(h)
+        try
+            return _with_blockviews_h(f, c, (acc..., b), rest...)
+        finally
+            _release_blockview!(b)
+        end
+    else
+        return _with_blockviews_h(f, c, (acc..., b), rest...)
+    end
+end
+
 """
     _foreachblock(f, ts...; scheduler = nothing)
 
@@ -302,15 +322,18 @@ function _foreachblock(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
     s1 = blocksectors(t)
     ss = map(blocksectors, ts)
     allsectors = _all_same_sectors(s1, ss...) ? s1 : union(s1, ss...)
+    h1 = _blockview_handle(t)
+    hs = map(_blockview_handle, ts)
     for c in allsectors
-        _with_blockviews(f, c, (), t, ts...)
+        _with_blockviews_h(f, c, (), h1, hs...)
     end
     return nothing
 end
 function _foreachblock(f, t; scheduler = nothing)
-    if _blockview_releasable(t)
+    h = _blockview_handle(t)
+    if _handle_releasable(h)
         for c in blocksectors(t)
-            b = _blockview(t, c)
+            b = _blockview_from_handle(h, c)
             try
                 f(c, (b,))
             finally
@@ -318,8 +341,8 @@ function _foreachblock(f, t; scheduler = nothing)
             end
         end
     else
-        for c in blocksectors(t)
-            f(c, (_blockview(t, c),))
+        for (c, b) in blocks(t)
+            f(c, (b,))
         end
     end
     return nothing

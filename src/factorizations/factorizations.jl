@@ -9,6 +9,7 @@ using ..TensorKit
 using ..TensorKit: AdjointTensorMap, DictGradedSpace, SectorDict, SectorVector,
     TupleGradedSpace,
     blocktype, foreachblock, _foreachblock, _blockview, _blockview_releasable,
+    _blockview_handle, _blockview_from_handle, _handle_releasable,
     _release_blockview!, one!,
     similar_diagonal, similarstoragetype
 using ..TensorKit: GLOBAL_TIMER

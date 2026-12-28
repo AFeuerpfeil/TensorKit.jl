@@ -31,6 +31,13 @@ block(t::AdjointTensorMap, s::Sector) = block(parent(t), s)'
 @inline _blockview_releasable(t::AdjointTensorMap) = _blockview_releasable(parent(t))
 @inline _blockview(t::AdjointTensorMap, c::Sector) = adjoint(_blockview(parent(t), c))
 
+struct _AdjBlockViewHandle{H}
+    h::H
+end
+@inline _blockview_handle(t::AdjointTensorMap) = _AdjBlockViewHandle(_blockview_handle(parent(t)))
+@inline _blockview_from_handle(h::_AdjBlockViewHandle, c::Sector) = adjoint(_blockview_from_handle(h.h, c))
+@inline _handle_releasable(h::_AdjBlockViewHandle) = _handle_releasable(h.h)
+
 blocks(t::AdjointTensorMap) = AdjointBlockIterator(blocks(parent(t)))
 
 function blocktype(::Type{AdjointTensorMap{T, S, N₁, N₂, TT}}) where {T, S, N₁, N₂, TT}

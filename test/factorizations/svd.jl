@@ -382,12 +382,12 @@ TensorKit.blocksectors(t::_NonReleasableTestTensorMap) = keys(t.blks)
     @test TensorKit.Factorizations.truncate_diagonal!(Ddst, Dsrc, inds_d) === Ddst
     @test diagview(block(Ddst, U1Irrep(0))) == diagview(block(Dsrc, U1Irrep(0)))[2:2]
 
-    # _blockview_releasable trait checks (constant-folded)
-    @test (@constinferred TensorKit._blockview_releasable(A)) === true
-    @test (@constinferred TensorKit._blockview_releasable(A')) === true
-    @test (@constinferred TensorKit._blockview_releasable(Dsrc)) === true
+    # _blockview_releasable trait checks (constant-folded; false for CPU Vector storage)
+    @test (@constinferred TensorKit._blockview_releasable(A)) === false
+    @test (@constinferred TensorKit._blockview_releasable(A')) === false
+    @test (@constinferred TensorKit._blockview_releasable(Dsrc)) === false
     sv = svd_vals(A)
-    @test (@constinferred TensorKit._blockview_releasable(sv)) === true
+    @test (@constinferred TensorKit._blockview_releasable(sv)) === false
     custom = _NonReleasableTestTensorMap(
         V2 ← V2, TensorKit.SectorDict(U1Irrep(0) => ones(ComplexF64, 1, 1))
     )

@@ -19,6 +19,7 @@ using TensorKit: UniqueTreeTransformer, GenericTreeTransformer, TraceTransformer
 using TensorKit: SubblockIterator
 import TensorKit: randisometry, rand, randn, fill_braidingsubblock!, add_transform_kernel!, trace_transform_kernel!
 
+@inline TensorKit._has_releasable_storage(::AnyGPUVector) = true
 @inline function TensorKit._make_block_mat(data::AnyGPUVector{T}, r::UnitRange{Int}, sz::Dims{2}) where {T}
     @boundscheck checkbounds(data, r)
     return GPUArrays.derive(T, data, sz, first(r) - 1)

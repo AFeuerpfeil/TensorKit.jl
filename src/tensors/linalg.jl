@@ -229,16 +229,20 @@ function LinearAlgebra.adjoint!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap
     space(tdst) == adjoint(space(tsrc)) ||
         throw(SpaceMismatch("$(space(tdst)) ≠ adjoint($(space(tsrc)))"))
     _foreachblock(tdst, tsrc) do _, (bdst, bsrc)
-        sdst = StridedView(bdst)
-        try
-            ssrc = StridedView(bsrc)
+        if _blockview_releasable(tdst) || _blockview_releasable(tsrc)
+            sdst = StridedView(bdst)
             try
-                adjoint!(sdst, ssrc)
+                ssrc = StridedView(bsrc)
+                try
+                    adjoint!(sdst, ssrc)
+                finally
+                    parent(ssrc) === bsrc || _release_blockview!(parent(ssrc))
+                end
             finally
-                parent(ssrc) === bsrc || _release_blockview!(parent(ssrc))
+                parent(sdst) === bdst || _release_blockview!(parent(sdst))
             end
-        finally
-            parent(sdst) === bdst || _release_blockview!(parent(sdst))
+        else
+            adjoint!(StridedView(bdst), StridedView(bsrc))
         end
     end
     return tdst
@@ -278,31 +282,36 @@ function LinearAlgebra.norm(t::AbstractTensorMap, p::Real = 2)
     return _norm_tensor(t, p, init)
 end
 function _norm_tensor(t::AbstractTensorMap, p::Real, init::Number)
-    if p == Inf
-        acc = init
-        for c in blocksectors(t)
-            b = _blockview(t, c)
-            try
-                acc = max(acc, oftype(init, maximum(abs, b; init)))
-            finally
-                _blockview_releasable(t) && _release_blockview!(b)
+    if _blockview_releasable(t)
+        h = _blockview_handle(t)
+        if p == Inf
+            acc = init
+            for c in blocksectors(t)
+                b = _blockview_from_handle(h, c)
+                try
+                    acc = max(acc, oftype(init, maximum(abs, b; init)))
+                finally
+                    _release_blockview!(b)
+                end
             end
-        end
-        return acc
-    elseif p > 0 # finite positive p
-        np = init
-        for c in blocksectors(t)
-            b = _blockview(t, c)
-            try
-                np += oftype(init, dim(c) * norm(b, p)^p)
-            finally
-                _blockview_releasable(t) && _release_blockview!(b)
+            return acc
+        elseif p > 0 # finite positive p
+            np = init
+            for c in blocksectors(t)
+                b = _blockview_from_handle(h, c)
+                try
+                    np += oftype(init, dim(c) * norm(b, p)^p)
+                finally
+                    _release_blockview!(b)
+                end
             end
+            return np^(inv(oftype(np, p)))
+        else
+            msg = "Norm with non-positive p is not defined for `AbstractTensorMap`"
+            throw(ArgumentError(msg))
         end
-        return np^(inv(oftype(np, p)))
     else
-        msg = "Norm with non-positive p is not defined for `AbstractTensorMap`"
-        throw(ArgumentError(msg))
+        return _norm(blocks(t), p, init)
     end
 end
 function _norm(blockiter, p::Real, init::Number)
@@ -371,12 +380,19 @@ function LinearAlgebra.tr(t::AbstractTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("Trace of a tensor only exist when domain == codomain"))
     s = zero(scalartype(t)) * zero(dimscalartype(sectortype(t)))
-    for c in blocksectors(t)
-        b = _blockview(t, c)
-        try
+    if _blockview_releasable(t)
+        h = _blockview_handle(t)
+        for c in blocksectors(t)
+            b = _blockview_from_handle(h, c)
+            try
+                s += dim(c) * tr(b)
+            finally
+                _release_blockview!(b)
+            end
+        end
+    else
+        for (c, b) in blocks(t)
             s += dim(c) * tr(b)
-        finally
-            _blockview_releasable(t) && _release_blockview!(b)
         end
     end
     return s

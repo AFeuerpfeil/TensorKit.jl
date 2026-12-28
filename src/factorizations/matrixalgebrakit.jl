@@ -66,25 +66,40 @@ for (f!, bf!) in ((:svd_compact!, :batched_svd_compact!), (:svd_full!, :batched_
             # no `return` inside `@timeit_debug`: it lowers to `try/finally`, and multiple
             # returns through the `finally` make inference add a spurious `Nothing`
             if !isempty(cs) && MAK.supports_ragged_batch(MAK.$f!, alg, driver, storagetype(t))
-                As = Vector{Any}()
-                Us = Vector{Any}()
-                Ss = Vector{Any}()
-                Vᴴs = Vector{Any}()
-                try
-                    As_t = [_blockview(t, c) for c in cs]
-                    append!(As, As_t)
-                    Us_t = [_blockview(U, c) for c in cs]
-                    append!(Us, Us_t)
-                    Ss_t = [_blockview(S, c) for c in cs]
-                    append!(Ss, Ss_t)
-                    Vᴴs_t = [_blockview(Vᴴ, c) for c in cs]
-                    append!(Vᴴs, Vᴴs_t)
-                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As_t, (Us_t, Ss_t, Vᴴs_t), alg)
-                finally
-                    _blockview_releasable(Vᴴ) && foreach(_release_blockview!, Vᴴs)
-                    _blockview_releasable(S) && foreach(_release_blockview!, Ss)
-                    _blockview_releasable(U) && foreach(_release_blockview!, Us)
-                    _blockview_releasable(t) && foreach(_release_blockview!, As)
+                ht = _blockview_handle(t)
+                hU = _blockview_handle(U)
+                hS = _blockview_handle(S)
+                hV = _blockview_handle(Vᴴ)
+                if _blockview_releasable(t) || _blockview_releasable(U) ||
+                        _blockview_releasable(S) || _blockview_releasable(Vᴴ)
+                    c1 = first(cs)
+                    As_1 = _blockview_from_handle(ht, c1)
+                    As = typeof(As_1)[]
+                    sizehint!(As, length(cs))
+                    push!(As, As_1)
+                    Us = nothing
+                    Ss = nothing
+                    Vᴴs = nothing
+                    try
+                        for i in 2:length(cs)
+                            push!(As, _blockview_from_handle(ht, cs[i]))
+                        end
+                        Us = [_blockview_from_handle(hU, c) for c in cs]
+                        Ss = [_blockview_from_handle(hS, c) for c in cs]
+                        Vᴴs = [_blockview_from_handle(hV, c) for c in cs]
+                        @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, (Us, Ss, Vᴴs), alg)
+                    finally
+                        Vᴴs !== nothing && _blockview_releasable(Vᴴ) && foreach(_release_blockview!, Vᴴs)
+                        Ss !== nothing && _blockview_releasable(S) && foreach(_release_blockview!, Ss)
+                        Us !== nothing && _blockview_releasable(U) && foreach(_release_blockview!, Us)
+                        _blockview_releasable(t) && foreach(_release_blockview!, As)
+                    end
+                else
+                    As = [_blockview_from_handle(ht, c) for c in cs]
+                    Us = [_blockview_from_handle(hU, c) for c in cs]
+                    Ss = [_blockview_from_handle(hS, c) for c in cs]
+                    Vᴴs = [_blockview_from_handle(hV, c) for c in cs]
+                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, (Us, Ss, Vᴴs), alg)
                 end
             else
                 _foreachblock(t, U, S, Vᴴ) do _, (tblock, Fblocks...)
@@ -132,17 +147,22 @@ for (f!, bf!) in ((:svd_vals!, :batched_svd_vals!),)
             driver = get(alg.kwargs, :driver, MAK.DefaultDriver())
             cs = blocksectors(t)
             if !isempty(cs) && MAK.supports_ragged_batch(MAK.$f!, alg, driver, storagetype(t))
-                As = Vector{Any}()
-                Ss = Vector{Any}()
-                try
-                    As_t = [_blockview(t, c) for c in cs]
-                    append!(As, As_t)
-                    Ss_t = [_blockview(S, c) for c in cs]
-                    append!(Ss, Ss_t)
-                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As_t, Ss_t, alg)
-                finally
-                    _blockview_releasable(S) && foreach(_release_blockview!, Ss)
-                    _blockview_releasable(t) && foreach(_release_blockview!, As)
+                ht = _blockview_handle(t)
+                hS = _blockview_handle(S)
+                if _blockview_releasable(t) || _blockview_releasable(S)
+                    As = [_blockview_from_handle(ht, c) for c in cs]
+                    Ss = nothing
+                    try
+                        Ss = [_blockview_from_handle(hS, c) for c in cs]
+                        @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, Ss, alg)
+                    finally
+                        Ss !== nothing && _blockview_releasable(S) && foreach(_release_blockview!, Ss)
+                        _blockview_releasable(t) && foreach(_release_blockview!, As)
+                    end
+                else
+                    As = [_blockview_from_handle(ht, c) for c in cs]
+                    Ss = [_blockview_from_handle(hS, c) for c in cs]
+                    @timeit_debug GLOBAL_TIMER "batched: MatrixAlgebraKit" MAK.$bf!(As, Ss, alg)
                 end
             else
                 _foreachblock(t, S) do _, (tblock, Sblock)

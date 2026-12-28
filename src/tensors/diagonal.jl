@@ -203,14 +203,21 @@ end
     return Diagonal(_make_block_vec(iter.t.data, r))
 end
 
-@inline _blockview_releasable(::DiagonalTensorMap) = true
+@inline _blockview_releasable(d::DiagonalTensorMap) = _has_releasable_storage(d.data)
 
-@inline function _blockview(d::DiagonalTensorMap, c::Sector)
+@inline function _blockview(d::DiagonalTensorMap, c::Sector, bs = diagonalblockstructure(space(d)))
     sectortype(d) === typeof(c) || throw(SectorMismatch())
-    bs = diagonalblockstructure(space(d))
     r = get(bs, c, 1:0)
     return Diagonal(_make_block_vec(d.data, r))
 end
+
+struct _DiagBlockViewHandle{D <: DiagonalTensorMap, S}
+    d::D
+    bs::S
+end
+@inline _blockview_handle(d::DiagonalTensorMap) = _DiagBlockViewHandle(d, diagonalblockstructure(space(d)))
+@inline _blockview_from_handle(h::_DiagBlockViewHandle, c::Sector) = _blockview(h.d, c, h.bs)
+@inline _handle_releasable(h::_DiagBlockViewHandle) = _has_releasable_storage(h.d.data)
 
 # Indexing and getting and setting the data at the subblock level
 #-----------------------------------------------------------------

@@ -116,17 +116,27 @@ function VectorInterface.inner(tx::AbstractTensorMap, ty::AbstractTensorMap)
     InnerProductStyle(tx) === EuclideanInnerProduct() || throw_invalid_innerproduct(:inner)
     T = VectorInterface.promote_inner(tx, ty)
     s = zero(T)
-    for c in blocksectors(tx)
-        bx = _blockview(tx, c)
-        try
-            by = _blockview(ty, c)
+    hx = _blockview_handle(tx)
+    hy = _blockview_handle(ty)
+    relx = _handle_releasable(hx)
+    rely = _handle_releasable(hy)
+    if relx || rely
+        for c in blocksectors(tx)
+            bx = _blockview_from_handle(hx, c)
             try
-                s += convert(T, dim(c)) * inner(bx, by)
+                by = _blockview_from_handle(hy, c)
+                try
+                    s += convert(T, dim(c)) * inner(bx, by)
+                finally
+                    rely && _release_blockview!(by)
+                end
             finally
-                _blockview_releasable(ty) && _release_blockview!(by)
+                relx && _release_blockview!(bx)
             end
-        finally
-            _blockview_releasable(tx) && _release_blockview!(bx)
+        end
+    else
+        for c in blocksectors(tx)
+            s += convert(T, dim(c)) * inner(_blockview_from_handle(hx, c), _blockview_from_handle(hy, c))
         end
     end
     return s
@@ -140,17 +150,23 @@ function VectorInterface.inner(tx::TensorMap, ty::TensorMap)
         T = VectorInterface.promote_inner(tx, ty)
         s = zero(T)
         bs = blockstructure(space(tx))
-        for (c, (_, r)) in pairs(bs)
-            bx = _make_block_vec(tx.data, r)
-            try
-                by = _make_block_vec(ty.data, r)
+        if _has_releasable_storage(tx.data) || _has_releasable_storage(ty.data)
+            for (c, (_, r)) in pairs(bs)
+                bx = _make_block_vec(tx.data, r)
                 try
-                    s += convert(T, dim(c)) * inner(bx, by)
+                    by = _make_block_vec(ty.data, r)
+                    try
+                        s += convert(T, dim(c)) * inner(bx, by)
+                    finally
+                        _release_blockview!(by)
+                    end
                 finally
-                    _release_blockview!(by)
+                    _release_blockview!(bx)
                 end
-            finally
-                _release_blockview!(bx)
+            end
+        else
+            for (c, (_, r)) in pairs(bs)
+                s += convert(T, dim(c)) * inner(_make_block_vec(tx.data, r), _make_block_vec(ty.data, r))
             end
         end
     end
