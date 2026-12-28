@@ -1,19 +1,169 @@
 """
-    struct BlockIterator{T<:AbstractTensorMap,S}
+    abstract type AbstractBlockIterator
 
-Iterator over the blocks of type `T`, possibly holding some pre-computed data of type `S`
+Supertype of the iterators returned by [`blocks`](@ref), over `sector => block` pairs.
+
+Next to iteration, the blocks can be looked up by sector, with the token interface of
+Dictionaries.jl: `gettoken(iter, c)` returns whether there is a block for `c`, together with a token
+from which `gettokenvalue(iter, token)` retrieves that block without looking up `c` again.
+Subtypes implement `iterate`, `length`, `eltype`, `gettoken` and `gettokenvalue`; `iter[c]` and
+`hasblock(iter, c)` then follow.
+
+Unlike [`block(t, c)`](@ref), which returns an empty block of the right size, `iter[c]` throws a
+`KeyError` if there is no block for `c`.
 """
-struct BlockIterator{T <: AbstractTensorMap, S}
+abstract type AbstractBlockIterator end
+
+Base.IteratorSize(::AbstractBlockIterator) = Base.HasLength()
+Base.IteratorEltype(::AbstractBlockIterator) = Base.HasEltype()
+hasblock(iter::AbstractBlockIterator, c::Sector) = first(gettoken(iter, c))
+function Base.getindex(iter::AbstractBlockIterator, c::Sector)
+    found, token = gettoken(iter, c)
+    found || throw(KeyError(c))
+    return gettokenvalue(iter, token)
+end
+
+"""
+    struct BlockIterator{T,S} <: AbstractBlockIterator
+
+Iterate over `sector => block` pairs.
+
+By default, `t` is a tensor and `structure` lists its sectors. A `TensorMap` stores only
+its data vector and block layout here, so tensors of different ranks can share the same
+iterator type.
+"""
+struct BlockIterator{T, S} <: AbstractBlockIterator
     t::T
     structure::S
 end
 
-Base.IteratorSize(::BlockIterator) = Base.HasLength()
-Base.IteratorEltype(::BlockIterator) = Base.HasEltype()
 Base.eltype(::Type{<:BlockIterator{T}}) where {T} = Pair{sectortype(T), blocktype(T)}
 Base.length(iter::BlockIterator) = length(iter.structure)
 Base.isdone(iter::BlockIterator, state...) = Base.isdone(iter.structure, state...)
 
+# default: the tensor and its block sectors
+function Base.iterate(iter::BlockIterator{<:AbstractTensorMap}, state...)
+    next = iterate(iter.structure, state...)
+    isnothing(next) && return next
+    c, newstate = next
+    return c => block(iter.t, c), newstate
+end
+
+# Block iterators without tokens of their own use the sector as token, following the fallback of
+# Dictionaries.jl for containers that are not tokenizable.
+Dictionaries.istokenizable(::BlockIterator) = false
+Dictionaries.tokentype(iter::BlockIterator) = sectortype(iter.t)
+Dictionaries.gettoken(iter::BlockIterator, c::Sector) = hasblock(iter.t, c), c
+Dictionaries.gettokenvalue(iter::BlockIterator, c) = block(iter.t, c)
+function Dictionaries.iteratetoken(iter::BlockIterator, state...)
+    next = iterate(iter, state...)
+    isnothing(next) && return nothing
+    (c, _), newstate = next
+    return c, newstate
+end
+
+# The default sector list supports lookup by position.
+const SectorBlocks = BlockIterator{<:Any, <:Indices}
+Dictionaries.istokenizable(::SectorBlocks) = true
+Dictionaries.tokentype(iter::SectorBlocks) = Dictionaries.tokentype(iter.structure)
+Dictionaries.gettoken(iter::SectorBlocks, c::Sector) = gettoken(iter.structure, c)
+Dictionaries.iteratetoken(iter::SectorBlocks, state...) = Dictionaries.iteratetoken(iter.structure, state...)
+function Dictionaries.gettokenvalue(iter::SectorBlocks, token)
+    c = gettokenvalue(iter.structure, token)
+    return block(iter.t, c)
+end
+
+"""
+    struct AdjointBlockIterator{I} <: AbstractBlockIterator
+
+Iterator over the blocks of an adjoint tensor, i.e. the adjoints of the blocks in the iterator
+`parent::I` over the blocks of its parent.
+"""
+struct AdjointBlockIterator{I <: AbstractBlockIterator} <: AbstractBlockIterator
+    parent::I
+end
+
+function Base.eltype(::Type{AdjointBlockIterator{I}}) where {I}
+    K, V = fieldtypes(eltype(I))
+    return Pair{K, Base.promote_op(adjoint, V)}
+end
+Base.length(iter::AdjointBlockIterator) = length(iter.parent)
+Base.isdone(iter::AdjointBlockIterator, state...) = Base.isdone(iter.parent, state...)
+
+function Base.iterate(iter::AdjointBlockIterator, state...)
+    next = iterate(iter.parent, state...)
+    isnothing(next) && return next
+    (c, b), newstate = next
+    return c => adjoint(b), newstate
+end
+Dictionaries.istokenizable(iter::AdjointBlockIterator) = Dictionaries.istokenizable(iter.parent)
+Dictionaries.tokentype(iter::AdjointBlockIterator) = Dictionaries.tokentype(iter.parent)
+Dictionaries.iteratetoken(iter::AdjointBlockIterator, state...) = Dictionaries.iteratetoken(iter.parent, state...)
+Dictionaries.gettoken(iter::AdjointBlockIterator, c::Sector) = gettoken(iter.parent, c)
+Dictionaries.gettokenvalue(iter::AdjointBlockIterator, token) = adjoint(gettokenvalue(iter.parent, token))
+
+"""
+    foreachsector(f, iters::AbstractBlockIterator...)
+
+Call `f(c, tokens)` for every sector `c` in which at least one of the block iterators `iters`
+has a block, where `tokens` holds `gettoken(iter, c)`, i.e. a pair `(found, token)`, for each
+iterator. `f` decides what a missing block means, and builds the blocks it needs with
+`gettokenvalue(iter, token)`.
+
+The loop is behind a function barrier on the block iterators: for a `TensorMap`, it only depends
+on the type of its blocks, and not on its spaces or number of indices.
+"""
+@noinline function foreachsector(f, iters::Vararg{AbstractBlockIterator, N}) where {N}
+    for c in SortedSectorUnion(map(keys, iters))
+        f(c, map(iter -> gettoken(iter, c), iters))
+    end
+    return nothing
+end
+
+"""
+    SortedSectorUnion(sectors::Tuple)
+
+Lazy iterator over the sorted union of the collections of sectors in `sectors`, each of which is
+sorted, as the block sectors of a tensor are. It merges them without allocating: its state holds
+the next element of each collection.
+"""
+struct SortedSectorUnion{I <: Sector, T <: Tuple}
+    sectors::T
+end
+SortedSectorUnion(sectors::Tuple) = SortedSectorUnion{eltype(first(sectors)), typeof(sectors)}(sectors)
+
+Base.IteratorSize(::Type{<:SortedSectorUnion}) = Base.SizeUnknown()
+Base.eltype(::Type{<:SortedSectorUnion{I}}) where {I} = I
+
+@inline Base.iterate(u::SortedSectorUnion) = _iterate_union(u, map(iterate, u.sectors))
+@inline Base.iterate(u::SortedSectorUnion, nexts) = _iterate_union(u, nexts)
+@inline function _iterate_union(u::SortedSectorUnion, nexts::Tuple)
+    c = _minhead(nexts)
+    isnothing(c) && return nothing
+    # advance every collection whose next element is `c`
+    nexts′ = map(u.sectors, nexts) do cs, next
+        @inline
+        return (!isnothing(next) && isequal(first(next), c)) ? iterate(cs, last(next)) : next
+    end
+    return c, nexts′
+end
+# the smallest next element of the collections, or `nothing` if they are all exhausted
+@inline _minhead(::Tuple{}) = nothing
+@inline function _minhead(nexts::Tuple)
+    a = _minhead(Base.tail(nexts))
+    next = first(nexts)
+    isnothing(next) && return a
+    b = first(next)
+    return (isnothing(a) || isless(b, a)) ? b : a
+end
+
+# the sectors of a block iterator, sorted, without building its blocks
+Base.keys(iter::AbstractBlockIterator) = (c for (c, _) in iter)
+Base.keys(iter::BlockIterator{<:AbstractTensorMap}) = blocksectors(iter.t)
+Base.keys(iter::AdjointBlockIterator) = keys(iter.parent)
+
+# Scoped internal block views and GPU DataRef release
+# ---------------------------------------------------
 """
     _release_blockview!(b)
 
@@ -31,7 +181,7 @@ No-op on CPU arrays and non-derived views (including `SubArray`).
 
 Internal trait returning `true` when `_release_owned_storage!(data)` frees reusable
 backing storage (e.g. `CuVector` device memory). Defaults to `false` on CPU arrays;
-specialized to `true` in `TensorKitCUDAExt`.
+specialized to `true` in `TensorKitCUDAExt` / `TensorKitGPUArraysExt`.
 """
 @inline _has_releasable_storage(::Any) = false
 
@@ -69,8 +219,8 @@ independently owned full-span buffer. No-op on CPU and non-CUDA arrays; speciali
 Internal trait indicating whether `_blockview(t, c)` returns a short-lived derived view
 that internal loops may safely release via `_release_blockview!`. Defaults to `false` so
 the generic fallback `_blockview(t, c) = block(t, c)` never releases storage owned by
-downstream `AbstractTensorMap` subtypes. Specialized to `true` for `TensorMap`,
-`DiagonalTensorMap`, `SectorVector`, and `AdjointTensorMap` wrapping a releasable parent.
+downstream `AbstractTensorMap` subtypes. Specialized for `TensorMap`, `DiagonalTensorMap`,
+`SectorVector`, and `AdjointTensorMap` wrapping a releasable parent.
 """
 @inline _blockview_releasable(::Any) = false
 
@@ -90,15 +240,55 @@ eager GPU refcount release in internal loops) must overload `_blockview`,
 """
 @inline _blockview(t, c::Sector) = block(t, c)
 
+# Token-based blockview helpers on `AbstractBlockIterator` for `foreachsector` loops.
+# Avoids double-derivation (`reshape(view(...))`) on GPU arrays and returns a compile-time
+# constant `_iter_releasable(iter)` (`false` on CPU) so `try/finally` is eliminated on CPU.
+@inline _iter_releasable(::AbstractBlockIterator) = false
+@inline _iter_releasable(iter::BlockIterator{<:DenseVector, <:Dictionary}) = _has_releasable_storage(iter.t)
+@inline _iter_releasable(iter::BlockIterator{<:AbstractTensorMap}) = _blockview_releasable(iter.t)
+@inline _iter_releasable(iter::AdjointBlockIterator) = _iter_releasable(iter.parent)
+
+@inline _gettokenblockview(iter::AbstractBlockIterator, token) = gettokenvalue(iter, token)
+@inline function _gettokenblockview(iter::BlockIterator{<:DenseVector, <:Dictionary}, token)
+    sz, r = gettokenvalue(iter.structure, token)
+    return _make_block_mat(iter.t, r, sz)
+end
+@inline _gettokenblockview(iter::AdjointBlockIterator, token) =
+    adjoint(_gettokenblockview(iter.parent, token))
+@inline _gettokenblockview(iter::BlockIterator{<:AbstractTensorMap}, c) = _blockview(iter.t, c)
+@inline function _gettokenblockview(iter::SectorBlocks, token)
+    c = gettokenvalue(iter.structure, token)
+    return _blockview(iter.t, c)
+end
+@inline function _gettokenblockview(iter::BlockIterator{<:AbstractTensorMap, <:Indices}, token)
+    c = gettokenvalue(iter.structure, token)
+    return _blockview(iter.t, c)
+end
+
 @inline _with_blockviews(f, c, acc::Tuple) = f(c, acc)
 @inline function _with_blockviews(f, c, acc::Tuple, t, rest...)
     b = _blockview(t, c)
-    try
+    if _blockview_releasable(t)
+        try
+            return _with_blockviews(f, c, (acc..., b), rest...)
+        finally
+            _release_blockview!(b)
+        end
+    else
         return _with_blockviews(f, c, (acc..., b), rest...)
-    finally
-        _blockview_releasable(t) && _release_blockview!(b)
     end
 end
+
+@inline function _same_sectors(s1, s2)::Bool
+    s1 === s2 && return true
+    length(s1) == length(s2) || return false
+    for (a, b) in zip(s1, s2)
+        isequal(a, b) || return false
+    end
+    return true
+end
+@inline _all_same_sectors(s1, s2) = _same_sectors(s1, s2)
+@inline _all_same_sectors(s1, s2, rest...) = _same_sectors(s1, s2) && _all_same_sectors(s1, rest...)
 
 """
     _foreachblock(f, ts...; scheduler = nothing)
@@ -109,20 +299,27 @@ acquired releasable GPU block view in a `try/finally` as soon as `f` returns (or
 Callers MUST NOT retain references to `bs` after `f` returns.
 """
 function _foreachblock(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
-    tensors = (t, ts...)
-    allsectors = union(map(blocksectors, tensors)...)
+    s1 = blocksectors(t)
+    ss = map(blocksectors, ts)
+    allsectors = _all_same_sectors(s1, ss...) ? s1 : union(s1, ss...)
     for c in allsectors
         _with_blockviews(f, c, (), t, ts...)
     end
     return nothing
 end
 function _foreachblock(f, t; scheduler = nothing)
-    for c in blocksectors(t)
-        b = _blockview(t, c)
-        try
-            f(c, (b,))
-        finally
-            _blockview_releasable(t) && _release_blockview!(b)
+    if _blockview_releasable(t)
+        for c in blocksectors(t)
+            b = _blockview(t, c)
+            try
+                f(c, (b,))
+            finally
+                _release_blockview!(b)
+            end
+        end
+    else
+        for c in blocksectors(t)
+            f(c, (_blockview(t, c),))
         end
     end
     return nothing
@@ -211,7 +408,13 @@ function Base.summary(io::IO, b::BlockIterator)
     return nothing
 end
 
-function Base.show(io::IO, mime::MIME"text/plain", b::BlockIterator)
+function Base.summary(io::IO, b::AdjointBlockIterator)
+    print(io, "adjoint of ")
+    summary(io, b.parent)
+    return nothing
+end
+
+function Base.show(io::IO, mime::MIME"text/plain", b::AbstractBlockIterator)
     summary(io, b)
     println(io, ":")
     (numlines, numcols) = get(io, :displaysize, displaysize(io))::Tuple{Int, Int}

@@ -413,157 +413,89 @@ const _DenseOrAdjTM = Union{TensorMap, AdjointTensorMap{<:Any, <:Any, <:Any, <:A
     return (tp.data, blockstructure(space(tp)), true)
 end
 
-@noinline function _dense_block_mul!(
-        dataC, bsC,
-        dataA, bsA, adjA::Bool,
-        dataB, bsB, adjB::Bool,
-        α::TC, β::TC
-    ) where {TC}
+@inline function _mul_block_iters!(
+        iterC::AbstractBlockIterator, iterA::AbstractBlockIterator, iterB::AbstractBlockIterator,
+        α, β
+    )
+    relC = _iter_releasable(iterC)
+    relA = _iter_releasable(iterA)
+    relB = _iter_releasable(iterB)
+    # `foreachsector` is a function barrier on the block iterators, which do not depend on the
+    # number of indices, such that tensors of different ranks share the compiled block loop.
     @timeit_debug GLOBAL_TIMER "dense: matmul" begin
-        iterC = pairs(bsC)
-        iterA = pairs(bsA)
-        iterB = pairs(bsB)
-        nextA = iterate(iterA)
-        nextB = iterate(iterB)
-        nextC = iterate(iterC)
-        while !isnothing(nextC)
-            (cC, (szC, rC)), stateC = nextC
-            if !isnothing(nextA) && !isnothing(nextB)
-                (cA, (szA, rA)), stateA = nextA
-                (cB, (szB, rB)), stateB = nextB
-                if cA == cC && cB == cC
-                    C = _make_block_mat(dataC, rC, szC)
-                    try
-                        A = _make_block_mat(dataA, rA, szA)
+        if relC || relA || relB
+            foreachsector(iterC, iterA, iterB) do _, ((hasC, tokenC), (hasA, tokenA), (hasB, tokenB))
+                hasC || return nothing
+                C = _gettokenblockview(iterC, tokenC)
+                try
+                    if hasA && hasB
+                        A = _gettokenblockview(iterA, tokenA)
                         try
-                            B = _make_block_mat(dataB, rB, szB)
+                            B = _gettokenblockview(iterB, tokenB)
                             try
-                                if adjA
-                                    if adjB
-                                        mul!(C, adjoint(A), adjoint(B), α, β)
-                                    else
-                                        mul!(C, adjoint(A), B, α, β)
-                                    end
-                                else
-                                    if adjB
-                                        mul!(C, A, adjoint(B), α, β)
-                                    else
-                                        mul!(C, A, B, α, β)
-                                    end
-                                end
+                                mul!(C, A, B, α, β)
                             finally
-                                _release_blockview!(B)
+                                relB && _release_blockview!(B)
                             end
                         finally
-                            _release_blockview!(A)
+                            relA && _release_blockview!(A)
                         end
-                    finally
-                        _release_blockview!(C)
-                    end
-                    nextA = iterate(iterA, stateA)
-                    nextB = iterate(iterB, stateB)
-                    nextC = iterate(iterC, stateC)
-                elseif cA < cC
-                    nextA = iterate(iterA, stateA)
-                elseif cB < cC
-                    nextB = iterate(iterB, stateB)
-                else
-                    C = _make_block_mat(dataC, rC, szC)
-                    try
-                        if iszero(β)
-                            fill!(C, zero(TC))
-                        elseif β != one(TC)
-                            rmul!(C, β)
-                        end
-                    finally
-                        _release_blockview!(C)
-                    end
-                    nextC = iterate(iterC, stateC)
-                end
-            else
-                C = _make_block_mat(dataC, rC, szC)
-                try
-                    if iszero(β)
-                        fill!(C, zero(TC))
-                    elseif β != one(TC)
-                        rmul!(C, β)
+                    elseif iszero(β)
+                        # Overwrite even if C contains NaNs.
+                        zerovector!(C)
+                    elseif !isone(β)
+                        scale!(C, β)
                     end
                 finally
-                    _release_blockview!(C)
+                    relC && _release_blockview!(C)
                 end
-                nextC = iterate(iterC, stateC)
+                return nothing
+            end
+        else
+            foreachsector(iterC, iterA, iterB) do _, ((hasC, tokenC), (hasA, tokenA), (hasB, tokenB))
+                hasC || return nothing
+                C = gettokenvalue(iterC, tokenC)
+                if hasA && hasB
+                    mul!(C, gettokenvalue(iterA, tokenA), gettokenvalue(iterB, tokenB), α, β)
+                elseif iszero(β)
+                    # Overwrite even if C contains NaNs.
+                    zerovector!(C)
+                elseif !isone(β)
+                    scale!(C, β)
+                end
+                return nothing
             end
         end
     end
     return nothing
 end
 
-function _generic_block_mul!(
-        tC::AbstractTensorMap, tA::AbstractTensorMap, tB::AbstractTensorMap, α, β
-    )
-    α, β = _blasscalar(α), _blasscalar(β)
-
-    @timeit_debug GLOBAL_TIMER "dense: matmul" begin
-        iterC = blocksectors(tC)
-        iterA = blocksectors(tA)
-        iterB = blocksectors(tB)
-        nextA = iterate(iterA)
-        nextB = iterate(iterB)
-        nextC = iterate(iterC)
-        while !isnothing(nextC)
-            cC, stateC = nextC
-            if !isnothing(nextA) && !isnothing(nextB)
-                cA, stateA = nextA
-                cB, stateB = nextB
-                if cA == cC && cB == cC
-                    C = _blockview(tC, cC)
-                    try
-                        A = _blockview(tA, cA)
-                        try
-                            B = _blockview(tB, cB)
-                            try
-                                mul!(C, A, B, α, β)
-                            finally
-                                _blockview_releasable(tB) && _release_blockview!(B)
-                            end
-                        finally
-                            _blockview_releasable(tA) && _release_blockview!(A)
-                        end
-                    finally
-                        _blockview_releasable(tC) && _release_blockview!(C)
-                    end
-                    nextA = iterate(iterA, stateA)
-                    nextB = iterate(iterB, stateB)
-                    nextC = iterate(iterC, stateC)
-                elseif cA < cC
-                    nextA = iterate(iterA, stateA)
-                elseif cB < cC
-                    nextB = iterate(iterB, stateB)
-                else
-                    if β != one(β)
-                        C = _blockview(tC, cC)
-                        try
-                            rmul!(C, β)
-                        finally
-                            _blockview_releasable(tC) && _release_blockview!(C)
-                        end
-                    end
-                    nextC = iterate(iterC, stateC)
-                end
-            else
-                if β != one(β)
-                    C = _blockview(tC, cC)
-                    try
-                        rmul!(C, β)
-                    finally
-                        _blockview_releasable(tC) && _release_blockview!(C)
-                    end
-                end
-                nextC = iterate(iterC, stateC)
-            end
+# Thin compatibility & GPU-extension hook: `TensorKitCUDAExt` specializes this method on
+# `CuVector{T}` (for `T <: _GEMM_SUPPORTED_T`) to dispatch to the grouped-GEMM backend.
+# On CPU and unsupported/mixed dtypes, delegate directly to `_mul_block_iters!` (`foreachsector`).
+@noinline function _dense_block_mul!(
+        dataC, bsC,
+        dataA, bsA, adjA::Bool,
+        dataB, bsB, adjB::Bool,
+        α::TC, β::TC
+    ) where {TC}
+    iterC = BlockIterator(dataC, bsC)
+    biA = BlockIterator(dataA, bsA)
+    biB = BlockIterator(dataB, bsB)
+    if adjA
+        if adjB
+            _mul_block_iters!(iterC, AdjointBlockIterator(biA), AdjointBlockIterator(biB), α, β)
+        else
+            _mul_block_iters!(iterC, AdjointBlockIterator(biA), biB, α, β)
+        end
+    else
+        if adjB
+            _mul_block_iters!(iterC, biA, AdjointBlockIterator(biB), α, β)
+        else
+            _mul_block_iters!(iterC, biA, biB, α, β)
         end
     end
-    return tC
+    return nothing
 end
 
 # TensorMap multiplication
@@ -579,7 +511,7 @@ function LinearAlgebra.mul!(
     α′ = _blasscalar(α)
     β′ = _blasscalar(β)
     TC = scalartype(tC)
-    if _can_convert_scalar(TC, α′) && _can_convert_scalar(TC, β′)
+    if _has_releasable_storage(tC.data) && _can_convert_scalar(TC, α′) && _can_convert_scalar(TC, β′)
         dataA, bsA, adjA = _unpack_dense(tA)
         dataB, bsB, adjB = _unpack_dense(tB)
         _dense_block_mul!(
@@ -590,7 +522,8 @@ function LinearAlgebra.mul!(
         )
         return tC
     end
-    return _generic_block_mul!(tC, tA, tB, α, β)
+    _mul_block_iters!(blocks(tC), blocks(tA), blocks(tB), α′, β′)
+    return tC
 end
 
 function LinearAlgebra.mul!(
@@ -598,7 +531,8 @@ function LinearAlgebra.mul!(
     )
     compose(space(tA), space(tB)) == space(tC) ||
         throw(SpaceMismatch(lazy"$(space(tC)) ≠ $(space(tA)) * $(space(tB))"))
-    return _generic_block_mul!(tC, tA, tB, α, β)
+    _mul_block_iters!(blocks(tC), blocks(tA), blocks(tB), _blasscalar(α), _blasscalar(β))
+    return tC
 end
 
 # TODO: consider spawning threads for different blocks, support backends
