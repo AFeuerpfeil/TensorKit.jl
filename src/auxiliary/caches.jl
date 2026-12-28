@@ -17,25 +17,51 @@ end
 # Internal hooks for GPU grouped-GEMM cache lifecycle (delegated via `Base.get_extension`
 # and `Base.invokelatest` to avoid method overwrites and Julia 1.12+ world-age / binding-
 # partition issues when `TensorKitCUDAExt` is loaded after a caller's world age).
-function _reclaim_gpu_gemm_caches!(; include_pinned::Bool = false)::Nothing
+"""
+    reclaim_gpu_gemm_caches!(; include_pinned::Bool = false) -> Nothing
+
+Reclaim unpinned (or all, when `include_pinned = true`) entries from the CUDA grouped-GEMM
+plan, pointer-scratch, and scalar-reference caches. No-op when `TensorKitCUDAExt` is not loaded.
+"""
+function reclaim_gpu_gemm_caches!(; include_pinned::Bool = false)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
     isnothing(ext) || Base.invokelatest(() -> ext._reclaim_gemm_cache!(include_pinned))
     return nothing
 end
-function _gpu_gemm_cache_bytes()::Int
+const _reclaim_gpu_gemm_caches! = reclaim_gpu_gemm_caches!
+
+"""
+    gemm_cache_bytes() -> Int
+
+Return the tracked GPU byte size of CUDA grouped-GEMM caches (plans, pointer scratch,
+scalar refs, graph-pinned refs, and deferred victims), or `0` when `TensorKitCUDAExt` is
+not loaded. See also [`cache_bytes`](@ref).
+"""
+function gemm_cache_bytes()::Int
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
     return isnothing(ext) ? 0 : Base.invokelatest(() -> ext._gemm_cache_bytes())::Int
 end
-function _unpin_gpu_gemm_stream!(stream)::Nothing
+const _gpu_gemm_cache_bytes = gemm_cache_bytes
+
+"""
+    unpin_gpu_gemm_stream!(stream) -> Nothing
+    unpin_gpu_gemm_stream!(sid, stream) -> Nothing
+
+Unpin CUDA grouped-GEMM cache entries associated with `stream` (or stream id `sid`) after
+the corresponding instantiated `CuGraphExec` has been finalized. No-op when
+`TensorKitCUDAExt` is not loaded.
+"""
+function unpin_gpu_gemm_stream!(stream)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
     isnothing(ext) || Base.invokelatest(() -> ext._unpin_gpu_gemm_stream_ext!(stream))
     return nothing
 end
-function _unpin_gpu_gemm_stream!(sid, stream)::Nothing
+function unpin_gpu_gemm_stream!(sid, stream)::Nothing
     ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
     isnothing(ext) || Base.invokelatest(() -> ext._unpin_gpu_gemm_stream_ext!(sid, stream))
     return nothing
 end
+const _unpin_gpu_gemm_stream! = unpin_gpu_gemm_stream!
 
 # Internal hooks for the KrylovKit non-Abelian inner-product weights cache lifecycle
 # (same `Base.get_extension` + `Base.invokelatest` pattern as `_reclaim_gpu_gemm_caches!`).

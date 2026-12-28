@@ -165,16 +165,18 @@ Base.keys(iter::AdjointBlockIterator) = keys(iter.parent)
 # Scoped internal block views and GPU DataRef release
 # ---------------------------------------------------
 """
-    _release_blockview!(b)
+    release_blockview!(b)
 
-Release any short-lived derived GPU block view created inside TensorKit internal loops
-(decrementing the parent storage's `DataRef` refcount without freeing the parent).
-No-op on CPU arrays and non-derived views (including `SubArray`).
+Release any short-lived derived GPU block view created inside TensorKit or downstream
+internal loops (decrementing the parent storage's `DataRef` refcount without freeing the
+parent). No-op on CPU arrays and non-derived views (including `SubArray`).
 """
-@inline _release_blockview!(::Any) = nothing
-@inline _release_blockview!(b::LinearAlgebra.Adjoint) = _release_blockview!(parent(b))
-@inline _release_blockview!(b::LinearAlgebra.Transpose) = _release_blockview!(parent(b))
-@inline _release_blockview!(b::LinearAlgebra.Diagonal) = _release_blockview!(b.diag)
+@inline release_blockview!(::Any) = nothing
+@inline release_blockview!(b::LinearAlgebra.Adjoint) = release_blockview!(parent(b))
+@inline release_blockview!(b::LinearAlgebra.Transpose) = release_blockview!(parent(b))
+@inline release_blockview!(b::LinearAlgebra.Diagonal) = release_blockview!(b.diag)
+
+const _release_blockview! = release_blockview!
 
 """
     _has_releasable_storage(data) -> Bool
@@ -207,45 +209,49 @@ independently owned full-span buffer. No-op on CPU and non-CUDA arrays; speciali
 # Internal helper: construct a block view into `data` with range `r` and matrix size `sz`.
 # On CPU this is identical to `reshape(view(data, r), sz)`.
 # GPU extensions specialize `_make_block_mat` / `_make_block_vec` to produce a single-derivation
-# view (avoiding the double `derive` of `reshape(view(...))`), which `_release_blockview!`
+# view (avoiding the double `derive` of `reshape(view(...))`), which `release_blockview!`
 # cleanly decrements back to zero refcount delta on exit.
 @inline _make_block_mat(data::AbstractVector, r::UnitRange{Int}, sz::Dims{2}) =
     reshape(view(data, r), sz)
 @inline _make_block_vec(data::AbstractVector, r::UnitRange{Int}) = view(data, r)
 
 """
-    _blockview_releasable(t) -> Bool
+    blockview_releasable(t) -> Bool
 
-Internal trait indicating whether `_blockview(t, c)` returns a short-lived derived view
-that internal loops may safely release via `_release_blockview!`. Defaults to `false` so
-the generic fallback `_blockview(t, c) = block(t, c)` never releases storage owned by
-downstream `AbstractTensorMap` subtypes. Specialized for `TensorMap`, `DiagonalTensorMap`,
-`SectorVector`, and `AdjointTensorMap` wrapping a releasable parent.
+Internal adapter trait indicating whether [`blockview(t, c)`](@ref) returns a short-lived
+derived view that internal loops may safely release via [`release_blockview!`](@ref).
+Defaults to `false` so the generic fallback `blockview(t, c) = block(t, c)` never releases
+storage owned by downstream `AbstractTensorMap` subtypes. Specialized for `TensorMap`,
+`DiagonalTensorMap`, `SectorVector`, and `AdjointTensorMap` wrapping a releasable parent.
 """
-@inline _blockview_releasable(::Any) = false
+@inline blockview_releasable(::Any) = false
+
+const _blockview_releasable = blockview_releasable
 
 """
-    _blockview(t, c::Sector)
+    blockview(t, c::Sector)
 
 Internal block accessor for short-lived loops. Returns the same matrix/vector block as
-`block(t, c)` (single-derivation on GPU) and, when `_blockview_releasable(t)` is `true`,
-MUST be paired with `_release_blockview!(b)` in a `try/finally` (or accessed via
-`_foreachblock`) when `b` does not escape the caller.
+`block(t, c)` (single-derivation on GPU) and, when [`blockview_releasable(t)`](@ref) is
+`true`, MUST be paired with [`release_blockview!(b)`](@ref) in a `try/finally` (or accessed
+via [`foreachblockview`](@ref) / [`with_blockviews`](@ref)) when `b` does not escape.
 
-The generic fallback `_blockview(t, c) = block(t, c)` assumes `block` returns a derived
-view or a fresh array and keeps `_blockview_releasable(t) == false` so internal loops do
+The generic fallback `blockview(t, c) = block(t, c)` assumes `block` returns a derived
+view or a fresh array and keeps `blockview_releasable(t) == false` so internal loops do
 not release it; downstream types whose `block` returns owned GPU storage (or that want
-eager GPU refcount release in internal loops) must overload `_blockview`,
-`_blockview_releasable`, and (if needed) `_release_blockview!`.
+eager GPU refcount release in internal loops) must overload `blockview`,
+`blockview_releasable`, and (if needed) `release_blockview!`.
 """
-@inline _blockview(t, c::Sector) = block(t, c)
+@inline blockview(t, c::Sector) = block(t, c)
+
+const _blockview = blockview
 
 # Token-based blockview helpers on `AbstractBlockIterator` for `foreachsector` loops.
 # Avoids double-derivation (`reshape(view(...))`) on GPU arrays and returns a compile-time
 # constant `_iter_releasable(iter)` (`false` on CPU) so `try/finally` is eliminated on CPU.
 @inline _iter_releasable(::AbstractBlockIterator) = false
 @inline _iter_releasable(iter::BlockIterator{<:DenseVector, <:Dictionary}) = _has_releasable_storage(iter.t)
-@inline _iter_releasable(iter::BlockIterator{<:AbstractTensorMap}) = _blockview_releasable(iter.t)
+@inline _iter_releasable(iter::BlockIterator{<:AbstractTensorMap}) = blockview_releasable(iter.t)
 @inline _iter_releasable(iter::AdjointBlockIterator) = _iter_releasable(iter.parent)
 
 @inline _gettokenblockview(iter::AbstractBlockIterator, token) = gettokenvalue(iter, token)
@@ -255,29 +261,39 @@ eager GPU refcount release in internal loops) must overload `_blockview`,
 end
 @inline _gettokenblockview(iter::AdjointBlockIterator, token) =
     adjoint(_gettokenblockview(iter.parent, token))
-@inline _gettokenblockview(iter::BlockIterator{<:AbstractTensorMap}, c) = _blockview(iter.t, c)
+@inline _gettokenblockview(iter::BlockIterator{<:AbstractTensorMap}, c) = blockview(iter.t, c)
 @inline function _gettokenblockview(iter::SectorBlocks, token)
     c = gettokenvalue(iter.structure, token)
-    return _blockview(iter.t, c)
+    return blockview(iter.t, c)
 end
 @inline function _gettokenblockview(iter::BlockIterator{<:AbstractTensorMap, <:Indices}, token)
     c = gettokenvalue(iter.structure, token)
-    return _blockview(iter.t, c)
+    return blockview(iter.t, c)
 end
 
 @inline _with_blockviews(f, c, acc::Tuple) = f(c, acc)
 @inline function _with_blockviews(f, c, acc::Tuple, t, rest...)
-    b = _blockview(t, c)
-    if _blockview_releasable(t)
+    b = blockview(t, c)
+    if blockview_releasable(t)
         try
             return _with_blockviews(f, c, (acc..., b), rest...)
         finally
-            _release_blockview!(b)
+            release_blockview!(b)
         end
     else
         return _with_blockviews(f, c, (acc..., b), rest...)
     end
 end
+
+"""
+    with_blockviews(f, c, ts...)
+
+Acquire temporary block views for sector `c` across `ts...`, invoke `f(c, bs)` with the
+tuple of block views `bs`, and release every releasable GPU block view in a `try/finally`
+as soon as `f` returns (or on error). Callers MUST NOT retain references to `bs` after `f`
+returns.
+"""
+@inline with_blockviews(f, c, ts...) = _with_blockviews(f, c, (), ts...)
 
 @inline function _same_sectors(s1, s2)::Bool
     s1 === s2 && return true
@@ -290,11 +306,11 @@ end
 @inline _all_same_sectors(s1, s2) = _same_sectors(s1, s2)
 @inline _all_same_sectors(s1, s2, rest...) = _same_sectors(s1, s2) && _all_same_sectors(s1, rest...)
 
-# Hoisted block-structure handle for `_foreachblock` so `TensorMap` / `DiagonalTensorMap` /
+# Hoisted block-structure handle for `foreachblockview` so `TensorMap` / `DiagonalTensorMap` /
 # `AdjointTensorMap` / `SectorVector` do not re-fetch `blockstructure(space(t))` on every sector.
 @inline _blockview_handle(t) = t
-@inline _blockview_from_handle(t, c::Sector) = _blockview(t, c)
-@inline _handle_releasable(t) = _blockview_releasable(t)
+@inline _blockview_from_handle(t, c::Sector) = blockview(t, c)
+@inline _handle_releasable(t) = blockview_releasable(t)
 
 @inline _with_blockviews_h(f, c, acc::Tuple) = f(c, acc)
 @inline function _with_blockviews_h(f, c, acc::Tuple, h, rest...)
@@ -303,7 +319,7 @@ end
         try
             return _with_blockviews_h(f, c, (acc..., b), rest...)
         finally
-            _release_blockview!(b)
+            release_blockview!(b)
         end
     else
         return _with_blockviews_h(f, c, (acc..., b), rest...)
@@ -311,14 +327,14 @@ end
 end
 
 """
-    _foreachblock(f, ts...; scheduler = nothing)
+    foreachblockview(f, ts...; scheduler = nothing)
 
 Internal scoped block iterator for hot loops. Calls `f(c, bs)` for each coupled sector `c`
 with temporary block views `bs`, acquiring each view incrementally and releasing every
 acquired releasable GPU block view in a `try/finally` as soon as `f` returns (or on error).
 Callers MUST NOT retain references to `bs` after `f` returns.
 """
-function _foreachblock(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
+function foreachblockview(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
     s1 = blocksectors(t)
     ss = map(blocksectors, ts)
     allsectors = _all_same_sectors(s1, ss...) ? s1 : union(s1, ss...)
@@ -329,7 +345,7 @@ function _foreachblock(f, t, ts::Vararg{Any, N}; scheduler = nothing) where {N}
     end
     return nothing
 end
-function _foreachblock(f, t; scheduler = nothing)
+function foreachblockview(f, t; scheduler = nothing)
     h = _blockview_handle(t)
     if _handle_releasable(h)
         for c in blocksectors(t)
@@ -337,7 +353,7 @@ function _foreachblock(f, t; scheduler = nothing)
             try
                 f(c, (b,))
             finally
-                _release_blockview!(b)
+                release_blockview!(b)
             end
         end
     else
@@ -347,6 +363,8 @@ function _foreachblock(f, t; scheduler = nothing)
     end
     return nothing
 end
+
+const _foreachblock = foreachblockview
 
 # TODO: fast-path when structures are the same?
 # TODO: implement scheduler

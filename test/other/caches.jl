@@ -114,6 +114,56 @@ MemoizationKit.@cached unrelated_cache(x) = [x]
             @test TensorKit.cache_bytes(; gemm = true) == TensorKit.cache_bytes(; gemm = false)
             @test TensorKit.cache_bytes(; device_only = true, gemm = true) ==
                 TensorKit.cache_bytes(; device_only = true, gemm = false)
+
+            # CUDA adapter CPU fallbacks & blockview protocol
+            @test TensorKit.cuda_ctx() === nothing
+            @test TensorKit.cuda_ctx_id() === UInt(0)
+            @test TensorKit.gemm_ctx_id(:not_a_ctx) === UInt(0)
+            @test !TensorKit.cuda_ctx_isvalid(:not_a_ctx)
+            @test TensorKit.gemm_stream_id(:not_a_stream) === UInt64(0)
+            @test TensorKit.cuda_stream_id() === UInt(0)
+            @test !TensorKit.is_gemm_capturing()
+            @test !TensorKit.is_gemm_capturing(:not_a_stream)
+            @test TensorKit.gemm_device_id(Float32[1, 2]) === -1
+            @test TensorKit.with_gemm_dev(() -> 99, :cpu) == 99
+            @test TensorKit.with_valid_ctx(() -> 99, :not_a_ctx) === nothing
+            @test TensorKit.collect_valid_ctxs!(Any[], Any[]) === nothing
+            @test !TensorKit.sync_context!(:not_a_ctx)
+            @test TensorKit.drain_retired_streams!() === nothing
+            @test TensorKit.is_stream_live(nothing)
+            @test !TensorKit.is_stream_live(:not_a_stream)
+            @test TensorKit.is_stream_entry_live_other(UInt64(1), nothing, UInt64(2))
+            @test !TensorKit.is_stream_entry_live_other(UInt64(1), nothing, UInt64(1))
+            @test TensorKit.alloc_on_helper_stream(() -> 123) == 123
+            @test TensorKit.gemm_scalar(Float32, 2.0) === 2.0f0
+            @test TensorKit.ensure_gemm_scalars_seeded!(:cpu, Float32) === nothing
+            @test TensorKit.gemm_scalar_ref(:cpu, Float32, 1.5) isa Base.RefValue{Float32}
+            @test TensorKit.raw_cu_ptr(Float32[1]) isa Vector{Float32}
+            @test !TensorKit.cu_buffers_overlap(Float32[1], Float32[2])
+            @test TensorKit.safe_unsafe_free!(Float32[1]) === nothing
+            @test TensorKit.upload_uncached(Vector, 1:3) == [1, 2, 3]
+            @test TensorKit.raw_device_vec([1, 2]) == [1, 2]
+            @test TensorKit.lookup_gemm_plan(:k, :st) === nothing
+            @test TensorKit.reclaim_gpu_gemm_caches!() === nothing
+            @test TensorKit.gemm_cache_bytes() == 0
+            @test TensorKit.unpin_gpu_gemm_stream!(:st) === nothing
+            @test_throws ErrorException TensorKit.get_ptr_scratch(:cpu, 4)
+            @test_throws ErrorException TensorKit.build_gemm_plan(TensorKit.GemmBlockDesc[], :cpu)
+
+            @test !TensorKit.blockview_releasable(t)
+            @test !TensorKit.blockview_releasable(adjoint(t))
+            @test TensorKit.release_blockview!(zeros(2, 2)) === nothing
+            c0 = first(blocksectors(t))
+            @test TensorKit.blockview(t, c0) == block(t, c0)
+            cnt = 0
+            TensorKit.foreachblockview(t, adjoint(t)) do _, (b1, b2)
+                cnt += 1
+                @test size(b1) == size(b2)
+            end
+            @test cnt == length(blocksectors(t))
+            @test TensorKit.with_blockviews(c0, t) do _, (b,)
+                size(b)
+            end == size(block(t, c0))
         finally
             TensorKit.set_device_cache_bytes!(orig_dev_bytes)
         end

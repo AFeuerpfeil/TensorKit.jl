@@ -156,6 +156,7 @@ using Adapt: Adapt
 include("auxiliary/timers.jl")
 include("auxiliary/auxiliary.jl")
 include("auxiliary/caches.jl")
+include("auxiliary/cuda_adapter.jl")
 include("auxiliary/dicts.jl")
 include("auxiliary/iterators.jl")
 include("auxiliary/random.jl")
