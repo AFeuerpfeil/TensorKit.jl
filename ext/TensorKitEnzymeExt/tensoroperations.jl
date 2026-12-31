@@ -167,9 +167,10 @@ end
         ΔC = C.dval
         pdA = TO.repartition(invperm(linearize(pA.val)), numout(A.val))
         TA = VectorInterface.promote_add(ΔC, α.val)
-        ΔAc = TO.tensoralloc_add(TA, ΔC, pdA, conjA.val, Val(false))
-        TO.tensoradd!(ΔAc, ΔC, pdA, conjA.val, conjA.val ? α.val : conj(α.val), Zero(), backend.val, allocator.val)
-        add!(A.dval, scalartype(A.dval) <: Real ? real(ΔAc) : ΔAc)
+        TensorKit._with_pullback_temp(TA, ΔC, pdA, conjA.val, allocator.val) do ΔAc
+            TO.tensoradd!(ΔAc, ΔC, pdA, conjA.val, conjA.val ? α.val : conj(α.val), Zero(), backend.val, allocator.val)
+            add!(A.dval, scalartype(A.dval) <: Real ? real(ΔAc) : ΔAc)
+        end
     end
     !is_inactive(config, C) && pullback_dC!(C.dval, β.val)
     return nothing, nothing, nothing, nothing, Δα, Δβ, nothing, nothing

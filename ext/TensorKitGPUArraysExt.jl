@@ -63,6 +63,7 @@ function MatrixAlgebraKit.findtruncated(
 
     result = similar(values, Bool)
     parent(result)[perm] .= cumulative_dim .<= strategy.howmany
+    foreach(GPUArrays.unsafe_free!, (parent(dims), perm, cumulative_dim))
     return result
 end
 
@@ -91,20 +92,26 @@ function MatrixAlgebraKit.findtruncated(
 
     result = similar(values, Bool)
     parent(result)[perm] .= cumulative_err .> ϵᵖmax
+    foreach(GPUArrays.unsafe_free!, (parent(ϵᵖ), perm, cumulative_err))
     return result
 end
 
+# returning a GPUSectorVector wrecks things in truncate_{co}domain because of scalar
+# indexing: copy the mask to the host and free the device copy right away
+function _findtruncated_host(values::GPUSectorVector, strategy)
+    ind = MatrixAlgebraKit.findtruncated(values, strategy)
+    ind_host = Adapt.adapt(Vector, ind)
+    parent(ind) isa AbstractGPUArray && GPUArrays.unsafe_free!(parent(ind))
+    return ind_host
+end
+
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::S) where {S <: MatrixAlgebraKit.TruncationStrategy}
-    # returning a GPUSectorVector wrecks things in truncate_{co}domain
-    # because of scalar indexing
-    return Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated(values, strategy))
+    return _findtruncated_host(values, strategy)
 end
 
 for strat in (:(MatrixAlgebraKit.TruncationByOrder), :(MatrixAlgebraKit.TruncationByError), :(MatrixAlgebraKit.TruncationIntersection), :(MatrixAlgebraKit.TruncationMultiplets), :(TensorKit.Factorizations.TruncationSpace))
     @eval function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::$strat)
-        # returning a GPUSectorVector wrecks things in truncate_{co}domain
-        # because of scalar indexing
-        return Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated(values, strategy))
+        return _findtruncated_host(values, strategy)
     end
 end
 
@@ -881,7 +888,8 @@ function TensorKit.trace_transform_kernel!(
     _tensormap(t) = t isa TensorMap ? t : copy!(similar(t, scalartype(t), space(t)), t)
     tdst, tsrc = _tensormap(dst.t), _tensormap(src.t)
     trace_transform_kernel!(tdst.data, tsrc.data, p, q, device, α, β, backend, allocator, ntasks)
-    tdst === dst.t || copy!(dst.t, tdst)
+    tsrc === src.t || GPUArrays.unsafe_free!(tsrc.data)
+    tdst === dst.t || (copy!(dst.t, tdst); GPUArrays.unsafe_free!(tdst.data))
     return nothing
 end
 

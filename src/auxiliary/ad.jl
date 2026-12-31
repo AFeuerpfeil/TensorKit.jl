@@ -20,5 +20,21 @@ function project_contract!(C, A, pA, conjA, B, pB, conjB, pAB, α, backend, allo
     end
 end
 
+# Pullback temporaries follow the TensorOperations allocator contract: `f(tmp)` runs on
+# `tmp = tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)`, which is freed afterwards.
+function _with_pullback_temp(f, TC, A, pA, conjA, allocator)
+    cp = TO.allocator_checkpoint!(allocator)
+    tmp = TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
+    try
+        return f(tmp)
+    finally
+        TO.tensorfree!(tmp, allocator)
+        TO.allocator_reset!(allocator, cp)
+    end
+end
+# trailing `(backend, allocator)` arguments of the rules, which may also be omitted
+_pullback_allocator(ba::Tuple{Any, Any}) = ba[2]
+_pullback_allocator(::Tuple) = TO.DefaultAllocator()
+
 _pullback_dα(α, ΔC, A) = TO.project_scalar(α, inner(A, ΔC))
 _pullback_dβ(β, ΔC, C) = TO.project_scalar(β, inner(C, ΔC))

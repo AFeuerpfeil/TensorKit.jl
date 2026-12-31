@@ -356,6 +356,7 @@ function LinearAlgebra.rank(
             r += dim(c) * count(>(tol), b)
         end
     end
+    _release_owned_storage!(parent(S))
     return r
 end
 
@@ -369,6 +370,7 @@ function LinearAlgebra.cond(t::AbstractTensorMap, p::Real = 2)
         S = MatrixAlgebraKit.svd_vals(t)
         maxS = maximum(parent(S))
         minS = minimum(parent(S))
+        _release_owned_storage!(parent(S))
         return iszero(maxS) ? oftype(maxS, Inf) : (maxS / minS)
     else
         throw(ArgumentError("cond currently only defined for p=2"))
