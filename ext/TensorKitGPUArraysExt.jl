@@ -63,6 +63,7 @@ function MatrixAlgebraKit.findtruncated(
 
     result = similar(values, Bool)
     parent(result)[perm] .= cumulative_dim .<= strategy.howmany
+    foreach(GPUArrays.unsafe_free!, (parent(dims), perm, cumulative_dim))
     return result
 end
 
@@ -91,6 +92,7 @@ function MatrixAlgebraKit.findtruncated(
 
     result = similar(values, Bool)
     parent(result)[perm] .= cumulative_err .> ϵᵖmax
+    foreach(GPUArrays.unsafe_free!, (parent(ϵᵖ), perm, cumulative_err))
     return result
 end
 
@@ -881,7 +883,8 @@ function TensorKit.trace_transform_kernel!(
     _tensormap(t) = t isa TensorMap ? t : copy!(similar(t, scalartype(t), space(t)), t)
     tdst, tsrc = _tensormap(dst.t), _tensormap(src.t)
     trace_transform_kernel!(tdst.data, tsrc.data, p, q, device, α, β, backend, allocator, ntasks)
-    tdst === dst.t || copy!(dst.t, tdst)
+    tsrc === src.t || GPUArrays.unsafe_free!(tsrc.data)
+    tdst === dst.t || (copy!(dst.t, tdst); GPUArrays.unsafe_free!(tdst.data))
     return nothing
 end
 

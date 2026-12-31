@@ -170,7 +170,9 @@ for f in (:sqrt, :log, :asin, :acos, :acosh, :atanh, :acoth)
         T = complex(float(scalartype(t)))
         tf = similar(t, T)
         TensorKit._foreachblock(tf, t) do _, (bf, b)
-            copy!(bf, parent($f(Hermitian(b))))
+            fb = parent($f(Hermitian(b)))
+            copy!(bf, fb)
+            CUDA.unsafe_free!(fb)
         end
         return tf
     end

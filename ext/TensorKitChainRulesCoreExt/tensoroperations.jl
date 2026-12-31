@@ -172,16 +172,20 @@ function ChainRulesCore.rrule(
         dA = @thunk let
             ip = invperm((linearize(p)..., q[1]..., q[2]...))
             pdA = TO.repartition(ip, numout(A))
-            E = one!(TO.tensoralloc_add(scalartype(A), A, q, conjA))
-            twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
-            pE = ((), TO.trivialpermutation(TO.numind(q)))
-            pΔC = (TO.trivialpermutation(TO.numind(p)), ())
-            TA = promote_scale(ΔC, α)
-            # TODO: allocator
-            _dA = tensoralloc_contract(TA, ΔC, pΔC, conjA, E, pE, conjA, pdA, Val(false))
-            _dA = tensorproduct!(
-                _dA, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
-            )
+            _dA = TensorKit._with_pullback_temp(
+                scalartype(A), A, q, conjA, TensorKit._pullback_allocator(ba)
+            ) do E
+                one!(E)
+                twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
+                pE = ((), TO.trivialpermutation(TO.numind(q)))
+                pΔC = (TO.trivialpermutation(TO.numind(p)), ())
+                TA = promote_scale(ΔC, α)
+                # TODO: allocator
+                dA′ = tensoralloc_contract(TA, ΔC, pΔC, conjA, E, pE, conjA, pdA, Val(false))
+                return tensorproduct!(
+                    dA′, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
+                )
+            end
             projectA(_dA)
         end
         dα = if _needs_tangent(α)
