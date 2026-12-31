@@ -71,7 +71,11 @@ function planartrace!(
     )
     S = check_spacetype(C, A)
     if BraidingStyle(sectortype(S)) == Bosonic()
-        return trace_permute!(C, A, (p₁, p₂), (q₁, q₂), α, β, backend, allocator)
+        if allocator isa TO.DefaultAllocator
+            return trace_permute!(C, A, (p₁, p₂), (q₁, q₂), α, β, backend)
+        else
+            return trace_permute!(C, A, (p₁, p₂), (q₁, q₂), α, β, backend, allocator)
+        end
     end
     (N₃ = length(q₁)) == length(q₂) ||
         throw(IndexError("number of trace indices does not match"))

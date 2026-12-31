@@ -108,4 +108,22 @@ TAs = is_ci ? (Duplicated,) : (Const, Duplicated)
             end
         end
     end
+    @timedtestset "tensortrace! AD rule interception (conjA=false/true)" begin
+        V = ℂ^2
+        p, q = ((1,), (3,)), ((2,), (4,))
+        for conjA in (false, true), T in eltypes
+            A = randn(T, V ⊗ V ← V ⊗ V)
+            C = randn!(TensorOperations.tensoralloc_add(T, A, p, conjA, Val(false)))
+            α, β = randn(T), randn(T)
+            EnzymeTestUtils.test_reverse(
+                TensorOperations.tensortrace!, Duplicated,
+                (copy(C), Duplicated), (A, Duplicated), (p, Const), (q, Const),
+                (conjA, Const), (α, Active), (β, Active),
+                (TensorOperations.DefaultBackend(), Const),
+                (TensorOperations.DefaultAllocator(), Const);
+                atol = default_tol(T), rtol = default_tol(T),
+                testset_name = "tensortrace! reverse conjA=$conjA ($T)",
+            )
+        end
+    end
 end
