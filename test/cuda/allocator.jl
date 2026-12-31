@@ -378,6 +378,14 @@ end
         @test A.data.data.rc.count[] == 1
         @test N_nt.data.data.rc.count[] == 1
         TO.tensorfree!(N_nt, cu_alloc)
+
+        # TruncationStrategy path (TK-07): exercises `_extend_singular_values` + eager free
+        N_tr = left_null(A; alg = :svd, trunc = trunctol(; atol = 1e-6))
+        @test isisometric(N_tr)
+        @test norm(N_tr' * A) ≈ 0 atol = 1e-5 * max(norm(A), 1.0)
+        @test A.data.data.rc.count[] == 1
+        @test N_tr.data.data.rc.count[] == 1
+        TO.tensorfree!(N_tr, cu_alloc)
         TO.tensorfree!(A, cu_alloc)
 
         B = _fresh_cu_tm(U1Space(0 => 1) ← U1Space(0 => 2, 1 => 3))
@@ -395,6 +403,13 @@ end
         @test B.data.data.rc.count[] == 1
         @test Nᴴ_nt.data.data.rc.count[] == 1
         TO.tensorfree!(Nᴴ_nt, cu_alloc)
+
+        Nᴴ_tr = right_null(B; alg = :svd, trunc = trunctol(; atol = 1e-6))
+        @test isisometric(Nᴴ_tr; side = :right)
+        @test norm(B * Nᴴ_tr') ≈ 0 atol = 1e-5 * max(norm(B), 1.0)
+        @test B.data.data.rc.count[] == 1
+        @test Nᴴ_tr.data.data.rc.count[] == 1
+        TO.tensorfree!(Nᴴ_tr, cu_alloc)
         TO.tensorfree!(B, cu_alloc)
 
         V1 = U1Space(0 => 4, 1 => 3)

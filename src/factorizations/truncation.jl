@@ -181,7 +181,7 @@ function _extend_singular_values(S::AbstractTensorMap, V::ElementarySpace)
             end
         end
     catch
-        _has_releasable_storage(parent(extended_S)) && _release_owned_storage!(parent(extended_S))
+        TensorKit._has_releasable_storage(parent(extended_S)) && TensorKit._release_owned_storage!(parent(extended_S))
         rethrow()
     end
     return extended_S
@@ -194,7 +194,7 @@ function MAK.truncate(
     inds = try
         MAK.findtruncated(extended_S, strategy)
     finally
-        _has_releasable_storage(parent(extended_S)) && _release_owned_storage!(parent(extended_S))
+        TensorKit._has_releasable_storage(parent(extended_S)) && TensorKit._release_owned_storage!(parent(extended_S))
     end
     V_truncated = truncate_space(space(S, 1), inds)
     Ũ = similar(U, codomain(U) ← V_truncated)
@@ -208,7 +208,7 @@ function MAK.truncate(
     inds = try
         MAK.findtruncated(extended_S, strategy)
     finally
-        _has_releasable_storage(parent(extended_S)) && _release_owned_storage!(parent(extended_S))
+        TensorKit._has_releasable_storage(parent(extended_S)) && TensorKit._release_owned_storage!(parent(extended_S))
     end
     V_truncated = truncate_space(dual(space(S, 2)), inds)
     Ṽᴴ = similar(Vᴴ, V_truncated ← domain(Vᴴ))
