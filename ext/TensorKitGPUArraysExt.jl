@@ -96,22 +96,17 @@ function MatrixAlgebraKit.findtruncated(
     return result
 end
 
-# returning a GPUSectorVector wrecks things in truncate_{co}domain because of scalar
-# indexing: copy the mask to the host and free the device copy right away
-function _findtruncated_host(values::GPUSectorVector, strategy)
-    ind = MatrixAlgebraKit.findtruncated(values, strategy)
-    ind_host = Adapt.adapt(Vector, ind)
-    parent(ind) isa AbstractGPUArray && GPUArrays.unsafe_free!(parent(ind))
-    return ind_host
-end
-
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::S) where {S <: MatrixAlgebraKit.TruncationStrategy}
-    return _findtruncated_host(values, strategy)
+    # returning a GPUSectorVector wrecks things in truncate_{co}domain
+    # because of scalar indexing
+    return Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated(values, strategy))
 end
 
 for strat in (:(MatrixAlgebraKit.TruncationByOrder), :(MatrixAlgebraKit.TruncationByError), :(MatrixAlgebraKit.TruncationIntersection), :(MatrixAlgebraKit.TruncationMultiplets), :(TensorKit.Factorizations.TruncationSpace))
     @eval function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::$strat)
-        return _findtruncated_host(values, strategy)
+        # returning a GPUSectorVector wrecks things in truncate_{co}domain
+        # because of scalar indexing
+        return Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated(values, strategy))
     end
 end
 
