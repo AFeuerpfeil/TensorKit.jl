@@ -120,6 +120,12 @@ end
 TensorKit.promote_storage_rule(::Type{<:CuArray{T, N}}, ::Type{<:CuArray{T, N}}) where {T, N} =
     CuArray{T, N, CUDA.default_memory}
 
+@inline function TensorKit._tensoralloc_storage(
+        ::Type{<:CuArray{T, N}}, structure, istemp::Val, allocator::TensorOperations.CUDAAllocator
+    ) where {T, N}
+    return TensorOperations.tensoralloc(CuArray{T, N}, structure, istemp, allocator)
+end
+
 # Note: `TensorKit._has_releasable_storage(::AnyGPUVector) = true` is defined in `TensorKitGPUArraysExt`.
 
 @inline function TensorKit._release_owned_storage!(d::CuVector)

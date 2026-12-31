@@ -38,10 +38,10 @@ function _free_temporaries(ex, temporaries)
             if i == length(newargs)
                 @assert isexpr(newargs[i], :(=))
                 lhs = newargs[i].args[1]
-                push!(newargs, Expr(:call, :tensorfree!, t))
+                push!(newargs, Expr(:call, GlobalRef(TO, :tensorfree!), t))
                 push!(newargs, lhs)
             else
-                newargs = insert!(newargs, i + 1, Expr(:call, :tensorfree!, t))
+                newargs = insert!(newargs, i + 1, Expr(:call, GlobalRef(TO, :tensorfree!), t))
             end
         end
         return Expr(:block, newargs...)

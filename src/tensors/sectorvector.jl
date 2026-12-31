@@ -104,10 +104,26 @@ function VectorInterface.inner(v1::SectorVector, v2::SectorVector)
     else
         T = VectorInterface.promote_inner(v1, v2)
         s = zero(T)
-        for c in blocksectors(v1)
-            b1 = block(v1, c)
-            b2 = block(v2, c)
-            s += convert(T, dim(c)) * inner(b1, b2)
+        rel1 = _has_releasable_storage(v1.data)
+        rel2 = _has_releasable_storage(v2.data)
+        if rel1 || rel2
+            for (c, r) in pairs(v1.structure)
+                b1 = _make_block_vec(v1.data, r)
+                try
+                    b2 = _make_block_vec(v2.data, r)
+                    try
+                        s += convert(T, dim(c)) * inner(b1, b2)
+                    finally
+                        rel2 && _release_blockview!(b2)
+                    end
+                finally
+                    rel1 && _release_blockview!(b1)
+                end
+            end
+        else
+            for (c, r) in pairs(v1.structure)
+                s += convert(T, dim(c)) * inner(_make_block_vec(v1.data, r), _make_block_vec(v2.data, r))
+            end
         end
     end
     return s
@@ -116,7 +132,40 @@ end
 LinearAlgebra.dot(v1::SectorVector, v2::SectorVector) = inner(v1, v2)
 
 function LinearAlgebra.norm(v::SectorVector, p::Real = 2)
-    return _norm(blocks(v), p, float(zero(real(scalartype(v)))))
+    init = float(zero(real(scalartype(v))))
+    if FusionStyle(sectortype(v)) isa UniqueFusion
+        return p == Inf ? maximum(abs, parent(v); init) :
+            p > 0 ? norm(parent(v), p) :
+            throw(ArgumentError("Norm with non-positive p is not defined for `SectorVector`"))
+    elseif _blockview_releasable(v)
+        if p == Inf
+            acc = init
+            for (_, r) in pairs(v.structure)
+                b = _make_block_vec(v.data, r)
+                try
+                    acc = max(acc, oftype(init, maximum(abs, b; init)))
+                finally
+                    _release_blockview!(b)
+                end
+            end
+            return acc
+        elseif p > 0
+            np = init
+            for (c, r) in pairs(v.structure)
+                b = _make_block_vec(v.data, r)
+                try
+                    np += oftype(init, dim(c) * norm(b, p)^p)
+                finally
+                    _release_blockview!(b)
+                end
+            end
+            return np^(inv(oftype(np, p)))
+        else
+            throw(ArgumentError("Norm with non-positive p is not defined for `SectorVector`"))
+        end
+    else
+        return _norm(blocks(v), p, init)
+    end
 end
 
 # Common functionality

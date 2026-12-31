@@ -5,11 +5,14 @@ function TO.tensorstructure(t::AbstractTensorMap, iA::Int, conjA::Bool)
     return !conjA ? space(t, iA) : conj(space(t, iA))
 end
 
+@inline _tensoralloc_storage(::Type{A}, n, istemp::Val, allocator) where {A} =
+    TO.tensoralloc(A, n, istemp, allocator)
+
 function TO.tensoralloc(
         ::Type{TT}, structure::TensorMapSpace, istemp::Val, allocator = TO.DefaultAllocator()
     ) where {TT <: AbstractTensorMap}
     A = storagetype(TT)
-    data = TO.tensoralloc(A, dim(structure), istemp, allocator)
+    data = _tensoralloc_storage(A, dim(structure), istemp, allocator)
     TT′ = tensormaptype(spacetype(structure), numout(structure), numin(structure), typeof(data))
     return TT′(data, structure)
 end
@@ -122,9 +125,9 @@ function TO.tensortrace!(
     )
     p_can = _canonicalize(p, C)
     if conjA
-        trace_permute!(C, adjoint(A), adjointtensorindices(A, p_can), adjointtensorindices(A, q), α, β, backend)
+        trace_permute!(C, adjoint(A), adjointtensorindices(A, p_can), adjointtensorindices(A, q), α, β, backend, allocator)
     else
-        trace_permute!(C, A, p_can, q, α, β, backend)
+        trace_permute!(C, A, p_can, q, α, β, backend, allocator)
     end
     return C
 end
@@ -226,7 +229,8 @@ TO.tensorcost(t::AbstractTensorMap, i::Int) = dim(space(t, i))
 """
     trace_permute!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap,
                    (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
-                   α::Number, β::Number, backend = TO.DefaultBackend())
+                   α::Number, β::Number,
+                   backend = TO.DefaultBackend(), allocator = TO.DefaultAllocator())
 
 Return the updated `tdst`, which is the result of adding `α * tsrc` to `tdst` after permuting
 the indices of `tsrc` according to `(p₁, p₂)` and furthermore tracing the indices in `q₁` and `q₂`.
@@ -234,17 +238,18 @@ the indices of `tsrc` according to `(p₁, p₂)` and furthermore tracing the in
 @noinline function trace_permute!(
         tdst::AbstractTensorMap,
         tsrc::AbstractTensorMap, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
-        α::Number, β::Number, backend = TO.DefaultBackend()
+        α::Number, β::Number,
+        backend = TO.DefaultBackend(), allocator = TO.DefaultAllocator()
     )
     tdst′, tsrc′, p′, q′, conjsrc, α′, β′ = _unwrap_trace_adjoints(tdst, tsrc, (p₁, p₂), (q₁, q₂), α, β)
-    _trace_permute_impl!(tdst′, tsrc′, p′, q′, conjsrc, α′, β′, backend)
+    _trace_permute_impl!(tdst′, tsrc′, p′, q′, conjsrc, α′, β′, backend, allocator)
     return tdst
 end
 
 @propagate_inbounds function _trace_permute_impl!(
         tdst::AbstractTensorMap,
         tsrc::AbstractTensorMap, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
-        conjsrc::Bool, α::Number, β::Number, backend
+        conjsrc::Bool, α::Number, β::Number, backend, allocator
     )
     # some input checks
     S = check_spacetype(tdst, tsrc)
@@ -270,11 +275,11 @@ end
 
     @timeit_debug GLOBAL_TIMER "trace_permute!" begin
         if all(has_array_view, (tdst, tsrc))
-            TO.tensortrace!(tdst[], tsrc[], (p₁, p₂), (q₁, q₂), conjsrc, α′, β′, backend)
+            TO.tensortrace!(tdst[], tsrc[], (p₁, p₂), (q₁, q₂), conjsrc, α′, β′, backend, allocator)
         elseif conjsrc
-            _trace_permute!(FusionStyle(I), tdst, tsrc, (p₁, p₂), (q₁, q₂), Val(true), α′, β′, backend)
+            _trace_permute!(FusionStyle(I), tdst, tsrc, (p₁, p₂), (q₁, q₂), Val(true), α′, β′, backend, allocator)
         else
-            _trace_permute!(FusionStyle(I), tdst, tsrc, (p₁, p₂), (q₁, q₂), Val(false), α′, β′, backend)
+            _trace_permute!(FusionStyle(I), tdst, tsrc, (p₁, p₂), (q₁, q₂), Val(false), α′, β′, backend, allocator)
         end
     end
 
@@ -283,7 +288,7 @@ end
 
 function _trace_permute!(
         ::UniqueFusion, tdst::AbstractTensorMap, tsrc::AbstractTensorMap,
-        (p₁, p₂), (q₁, q₂), ::Val{conjsrc}, α, β, backend
+        (p₁, p₂), (q₁, q₂), ::Val{conjsrc}, α, β, backend, allocator
     ) where {conjsrc}
     scale!(tdst, β)
     r₁, r₂ = (p₁..., q₁...), (p₂..., q₂...)
@@ -305,7 +310,7 @@ function _trace_permute!(
         C = tdst[f₁′′, f₂′′]
         A = conjsrc ? tsrc[f₂, f₁] : tsrc[f₁, f₂]
         α′ = α * coeff
-        TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), conjsrc, α′, One(), backend)
+        TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), conjsrc, α′, One(), backend, allocator)
     end
 
     return tdst
@@ -313,7 +318,7 @@ end
 
 function _trace_permute!(
         ::FusionStyle, tdst::AbstractTensorMap, tsrc::AbstractTensorMap,
-        (p₁, p₂), (q₁, q₂), ::Val{conjsrc}, α, β, backend
+        (p₁, p₂), (q₁, q₂), ::Val{conjsrc}, α, β, backend, allocator
     ) where {conjsrc}
     scale!(tdst, β)
     r₁, r₂ = (p₁..., q₁...), (p₂..., q₂...)
@@ -339,7 +344,7 @@ function _trace_permute!(
                 C = tdst[f₁′′, f₂′′]
                 A = conjsrc ? tsrc[f₂, f₁] : tsrc[f₁, f₂]
                 α′ = α * coeff
-                TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), conjsrc, α′, One(), backend)
+                TO.tensortrace!(C, A, (p₁, p₂), (q₁, q₂), conjsrc, α′, One(), backend, allocator)
             end
         end
     end

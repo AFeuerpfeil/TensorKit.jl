@@ -459,3 +459,57 @@ end
         @test !isempty(Array(b))
     end
 end
+
+@timedtestset "CUDAAllocator memory model on 3-param CuVector (TK-02)" begin
+    V = ℂ^2
+    alloc_uu = TO.CUDAAllocator{CUDA.UnifiedMemory, CUDA.DeviceMemory, CUDA.UnifiedMemory}()
+    alloc_ud = TO.CUDAAllocator{CUDA.UnifiedMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
+    TT = TensorMap{Float64, ComplexSpace, 2, 1, CuVector{Float64, CUDA.DeviceMemory}}
+
+    t_temp_u = TO.tensoralloc(TT, V ⊗ V ← V, Val(true), alloc_uu)
+    @test t_temp_u.data isa CuVector{Float64, CUDA.UnifiedMemory}
+    TO.tensorfree!(t_temp_u, alloc_uu)
+
+    t_temp_d = TO.tensoralloc(TT, V ⊗ V ← V, Val(true), alloc_ud)
+    @test t_temp_d.data isa CuVector{Float64, CUDA.DeviceMemory}
+    TO.tensorfree!(t_temp_d, alloc_ud)
+
+    t_out_u = TO.tensoralloc(TT, V ⊗ V ← V, Val(false), alloc_ud)
+    @test t_out_u.data isa CuVector{Float64, CUDA.UnifiedMemory}
+    TO.tensorfree!(t_out_u, alloc_ud)
+
+    DT = DiagonalTensorMap{Float64, ComplexSpace, CuVector{Float64, CUDA.DeviceMemory}}
+    d_temp_u = TO.tensoralloc(DT, V ← V, Val(true), alloc_uu)
+    @test d_temp_u.data isa CuVector{Float64, CUDA.UnifiedMemory}
+    TO.tensorfree!(d_temp_u, alloc_uu)
+end
+
+@timedtestset "CUDA SectorVector inner/norm & DiagonalTensorMap permute/transpose refcounts (TK-11/TK-12)" begin
+    cu_alloc = TO.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
+    Vsu = Vect[SU2Irrep](0 => 2, 1 // 2 => 3, 1 => 2)
+    v1 = TensorKit.SectorVector(CUDA.randn(ComplexF64, reduceddim(Vsu)), TensorKit.diagonalblockstructure(Vsu ← Vsu))
+    v2 = TensorKit.SectorVector(CUDA.randn(ComplexF64, reduceddim(Vsu)), TensorKit.diagonalblockstructure(Vsu ← Vsu))
+    @test v1.data.data.rc.count[] == 1
+    @test v2.data.data.rc.count[] == 1
+    @test isapprox(real(inner(v1, v1)), norm(v1)^2)
+    @test isfinite(abs(inner(v1, v2)))
+    @test isfinite(norm(v1, Inf))
+    @test isfinite(norm(v1, 1))
+    @test v1.data.data.rc.count[] == 1
+    @test v2.data.data.rc.count[] == 1
+    CUDA.unsafe_free!(v1.data)
+    CUDA.unsafe_free!(v2.data)
+
+    for Vd in (U1Space(0 => 2, 1 => 3, -1 => 2), Vsu)
+        d = DiagonalTensorMap(CUDA.randn(ComplexF64, reduceddim(Vd)), Vd)
+        @test d.data.data.rc.count[] == 1
+        dp = permute(d, ((2,), (1,)))
+        dt = transpose(d, ((2,), (1,)))
+        @test d.data.data.rc.count[] == 1
+        @test dp.data.data.rc.count[] == 1
+        @test dt.data.data.rc.count[] == 1
+        TO.tensorfree!(dp, cu_alloc)
+        TO.tensorfree!(dt, cu_alloc)
+        TO.tensorfree!(d, cu_alloc)
+    end
+end

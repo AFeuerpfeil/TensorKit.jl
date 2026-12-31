@@ -851,7 +851,7 @@ function TensorKit.trace_transform_kernel!(
     kernel_backend = get_backend(dst)
     cp = TO.allocator_checkpoint!(allocator)
     try
-        partials = TO.tensoralloc(similarstoragetype(src), device.npartials, Val(true), allocator)
+        partials = TensorKit._tensoralloc_storage(similarstoragetype(src), device.npartials, Val(true), allocator)
         try
             if device.npartials > 0
                 partial_trace_kernel!(kernel_backend)(

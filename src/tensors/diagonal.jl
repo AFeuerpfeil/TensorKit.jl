@@ -258,19 +258,36 @@ function permute(
         return DiagonalTensorMap(copy ? Base.copy(d.data) : d.data, dual(d.domain))
 
     d′ = typeof(d)(undef, dual(d.domain))
+    rel′ = _blockview_releasable(d′)
     if FusionStyle(sectortype(d)) === UniqueFusion()
-        for (c, b) in blocks(d)
+        _foreachblock(d) do c, (b,)
             f = only(fusiontrees(codomain(d), c))
             (f′, _), coeff = permute((f, f), (p₁, p₂))
             c′ = f′.coupled
-            scale!(block(d′, c′), b, coeff)
+            b′ = _blockview(d′, c′)
+            try
+                scale!(b′, b, coeff)
+            finally
+                rel′ && _release_blockview!(b′)
+            end
         end
     else
+        rel = _blockview_releasable(d)
         for src in fusionblocks(d)
             dst, U = permute(src, (p₁, p₂))
             c = only(fusiontrees(src))[1].coupled
             c′ = only(fusiontrees(dst))[1].coupled
-            scale!(block(d′, c′), block(d, c), only(U))
+            b = _blockview(d, c)
+            try
+                b′ = _blockview(d′, c′)
+                try
+                    scale!(b′, b, only(U))
+                finally
+                    rel′ && _release_blockview!(b′)
+                end
+            finally
+                rel && _release_blockview!(b)
+            end
         end
     end
     return d′
@@ -288,19 +305,36 @@ function LinearAlgebra.transpose(
         return DiagonalTensorMap(copy ? Base.copy(d.data) : d.data, dual(d.domain))
 
     d′ = typeof(d)(undef, dual(d.domain))
+    rel′ = _blockview_releasable(d′)
     if FusionStyle(sectortype(d)) === UniqueFusion()
-        for (c, b) in blocks(d)
+        _foreachblock(d) do c, (b,)
             f = only(fusiontrees(codomain(d), c))
             (f′, _), coeff = transpose((f, f), (p₁, p₂))
             c′ = f′.coupled
-            scale!(block(d′, c′), b, coeff)
+            b′ = _blockview(d′, c′)
+            try
+                scale!(b′, b, coeff)
+            finally
+                rel′ && _release_blockview!(b′)
+            end
         end
     else
+        rel = _blockview_releasable(d)
         for src in fusionblocks(d)
             dst, U = transpose(src, (p₁, p₂))
             c = only(fusiontrees(src))[1].coupled
             c′ = only(fusiontrees(dst))[1].coupled
-            scale!(block(d′, c′), block(d, c), only(U))
+            b = _blockview(d, c)
+            try
+                b′ = _blockview(d′, c′)
+                try
+                    scale!(b′, b, only(U))
+                finally
+                    rel′ && _release_blockview!(b′)
+                end
+            finally
+                rel && _release_blockview!(b)
+            end
         end
     end
     return d′
@@ -351,7 +385,7 @@ function TO.tensoralloc(
     domain(structure) == codomain(structure) || throw(ArgumentError("domain ≠ codomain"))
     V = only(domain(structure))
     dim = reduceddim(V)
-    data = TO.tensoralloc(M, dim, istemp, allocator)
+    data = _tensoralloc_storage(M, dim, istemp, allocator)
     return DiagonalTensorMap{T, S, typeof(data)}(data, V)
 end
 

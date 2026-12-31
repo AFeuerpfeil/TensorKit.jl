@@ -263,6 +263,35 @@ end
         end
     end
 
+    @testset "_free_temporaries emits GlobalRef(TO, :tensorfree!)" begin
+        W = ℂ^2
+        A = rand(T, W ← W ⊗ W)
+        B = rand(T, W ⊗ W ← W)
+        ex = @macroexpand @planar allocator = MarkerAllocator() C[i; j] := A[i; k l] *
+            τ[k l; m n] * B[m n; j]
+        frees = Any[]
+        function collect_frees(x)
+            x isa Expr || return nothing
+            if Meta.isexpr(x, :call) &&
+                    (x.args[1] === :tensorfree! ||
+                    (x.args[1] isa GlobalRef && x.args[1].name === :tensorfree!))
+                push!(frees, x)
+            end
+            foreach(collect_frees, x.args)
+            return nothing
+        end
+        collect_frees(ex)
+        @test !isempty(frees)
+        @test all(c -> c.args[1] == GlobalRef(TensorOperations, :tensorfree!), frees)
+        @test all(c -> c.args[end] == :(MarkerAllocator()), frees)
+
+        # Runtime check with ManualAllocator (frees temporary PtrArrays without UndefVarError)
+        @planar Cref[i; j] := A[i; k l] * τ[k l; m n] * B[m n; j]
+        @planar allocator = TensorOperations.ManualAllocator() Cm[i; j] := A[i; k l] *
+            τ[k l; m n] * B[m n; j]
+        @test Cm ≈ Cref
+    end
+
     @testset "contractcheck" begin
         V = ℂ^2
         A = rand(T, V ⊗ V ← V)

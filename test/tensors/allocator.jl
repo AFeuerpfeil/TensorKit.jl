@@ -356,3 +356,95 @@ end
     @test is_balanced(ta.inner)
     @test isempty(buf)
 end
+
+mutable struct TraceForwardAllocator
+    seen::Int
+end
+function TO.tensortrace!(
+        C::AbstractArray, A::AbstractArray, p::TO.Index2Tuple, q::TO.Index2Tuple,
+        conjA::Bool, α::Number, β::Number, backend, alloc::TraceForwardAllocator
+    )
+    alloc.seen += 1
+    return TO.tensortrace!(C, A, p, q, conjA, α, β, backend, TO.DefaultAllocator())
+end
+
+@timedtestset "Allocator forwarding in tensortrace!, Bosonic planartrace!, trace_permute!" begin
+    using .TestSetup: VRepU₁, VRepSU₂
+    for V in (ℂ^3, VRepU₁[1], VRepSU₂[1])
+        A = randn(ComplexF64, V ⊗ V ← V ⊗ V)
+        Cref = similar(A, V ← V)
+        C = similar(Cref)
+        p, q = ((1,), (3,)), ((2,), (4,))
+        TO.tensortrace!(Cref, A, p, q, false, 1.0, 0.0, TO.DefaultBackend(), TO.DefaultAllocator())
+
+        # TO.tensortrace! (conjA = false and true)
+        fa = TraceForwardAllocator(0)
+        TO.tensortrace!(C, A, p, q, false, 1.0, 0.0, TO.DefaultBackend(), fa)
+        @test fa.seen > 0
+        @test C ≈ Cref
+
+        Cconj = similar(A, V' ← V')
+        fa.seen = 0
+        TO.tensortrace!(Cconj, A, p, q, true, 1.0, 0.0, TO.DefaultBackend(), fa)
+        @test fa.seen > 0
+
+        # Bosonic planartrace!
+        fa.seen = 0
+        planartrace!(C, A, p, q, 1.0, 0.0, TO.DefaultBackend(), fa)
+        @test fa.seen > 0
+        @test C ≈ Cref
+
+        # Direct trace_permute!
+        fa.seen = 0
+        TensorKit.trace_permute!(C, A, p, q, 1.0, 0.0, TO.DefaultBackend(), fa)
+        @test fa.seen > 0
+        @test C ≈ Cref
+    end
+end
+
+@timedtestset "TrackingAllocator: BraidingTensor fallback materialization" begin
+    using .TestSetup: Vfib
+    V1, V2, V3 = Vfib[1], Vfib[2], Vfib[3]
+    bt = BraidingTensor(V1, V2) # V2 ⊗ V1 ← V1 ⊗ V2
+    bt_tm = TensorMap(bt)
+
+    function check_braiding_fallback(A, A_tm, pA, B, B_tm, pB, pAB)
+        VC = TO.tensorcontract_structure(A, pA, false, B, pB, false, pAB)
+        Cref = zeros(ComplexF64, VC)
+        planarcontract!(Cref, A_tm, pA, B_tm, pB, pAB, 1.0, 0.0, TO.DefaultBackend(), TO.DefaultAllocator())
+        C = similar(Cref)
+        check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            fill!(C, 0.0)
+            planarcontract!(C, A, pA, B, pB, pAB, 1.0, 0.0, TO.DefaultBackend(), alloc)
+            @test C ≈ Cref
+        end
+    end
+
+    # 1. Left BraidingTensor with length.(pA) != (2, 2)
+    B1 = randn(ComplexF64, V1 ← V3)
+    check_braiding_fallback(bt, bt_tm, ((1, 2, 4), (3,)), B1, B1, ((1,), (2,)), ((1, 2, 3), (4,)))
+
+    # 2. Left BraidingTensor with non-direct output pAB (cyclic rotation: cod=(3,), dom=(2, 1))
+    B2 = randn(ComplexF64, V1 ⊗ V2 ← V3)
+    check_braiding_fallback(bt, bt_tm, ((1, 2), (3, 4)), B2, B2, ((1, 2), (3,)), ((3,), (2, 1)))
+
+    # 3. Right BraidingTensor with length.(pB) != (2, 2)
+    A3 = randn(ComplexF64, V3 ← V2)
+    check_braiding_fallback(A3, A3, ((1,), (2,)), bt, bt_tm, ((1,), (3, 4, 2)), ((1,), (2, 3, 4)))
+
+    # 4. Right BraidingTensor with non-direct output pAB (cyclic rotation: cod=(3, 2), dom=(1,))
+    A4 = randn(ComplexF64, V3 ← V2 ⊗ V1)
+    check_braiding_fallback(A4, A4, ((1,), (2, 3)), bt, bt_tm, ((1, 2), (3, 4)), ((3, 2), (1,)))
+
+    # 5. BraidingTensor × BraidingTensor
+    bt2 = BraidingTensor(V2, V1)
+    bt2_tm = TensorMap(bt2)
+    check_braiding_fallback(bt, bt_tm, ((1, 2), (3, 4)), bt2, bt2_tm, ((1, 2), (3, 4)), ((1, 2), (3, 4)))
+
+    # ManualAllocator smoke check on materialized BraidingTensor fallback
+    C5m = zeros(ComplexF64, TO.tensorcontract_structure(bt, ((1, 2), (3, 4)), false, bt2, ((1, 2), (3, 4)), false, ((1, 2), (3, 4))))
+    C5ref = zeros(ComplexF64, space(C5m))
+    planarcontract!(C5ref, bt_tm, ((1, 2), (3, 4)), bt2_tm, ((1, 2), (3, 4)), ((1, 2), (3, 4)), 1.0, 0.0, TO.DefaultBackend(), TO.DefaultAllocator())
+    planarcontract!(C5m, bt, ((1, 2), (3, 4)), bt2, ((1, 2), (3, 4)), ((1, 2), (3, 4)), 1.0, 0.0, TO.DefaultBackend(), TO.ManualAllocator())
+    @test C5m ≈ C5ref
+end

@@ -199,6 +199,22 @@ function unwrap_adjoints(tdst, tsrc::BraidingTensor, p::Index2Tuple, levels, con
     return unwrap_adjoints(tdst, TensorMap(tsrc), p, levels, conjsrc, α, β)
 end
 
+function _with_materialized_braiding(f, b::BraidingTensor, allocator)
+    cp = TO.allocator_checkpoint!(allocator)
+    try
+        TT = tensormaptype(spacetype(b), numout(b), numin(b), storagetype(b))
+        bm = TO.tensoralloc(TT, space(b), Val(true), allocator)
+        try
+            copy!(bm, b)
+            return f(bm)
+        finally
+            TO.tensorfree!(bm, allocator)
+        end
+    finally
+        TO.allocator_reset!(allocator, cp)
+    end
+end
+
 function planarcontract!(
         C::AbstractTensorMap,
         A::BraidingTensor, pA::Index2Tuple,
@@ -209,13 +225,17 @@ function planarcontract!(
     )
     # special case only defined for contracting 2 indices
     length.(pA) == (2, 2) ||
-        return planarcontract!(C, TensorMap(A), pA, B, pB, pAB, α, β, backend, allocator)
+        return _with_materialized_braiding(A, allocator) do Am
+            planarcontract!(C, Am, pA, B, pB, pAB, α, β, backend, allocator)
+        end
 
     pA′, pB′, pAB′ = planar_contract_indices(A, pA, B, pB, pAB)
     # a destination that needs an additional transposition is left to the generic
     # implementation: the braid below would resolve the cyclic move as crossings
     _isdirectoutput(pAB′, length(pA′[1])) ||
-        return planarcontract!(C, TensorMap(A), pA, B, pB, pAB, α, β, backend, allocator)
+        return _with_materialized_braiding(A, allocator) do Am
+            planarcontract!(C, Am, pA, B, pB, pAB, α, β, backend, allocator)
+        end
 
     spacecheck_contract(C, A, pA′, false, B, pB′, false, pAB′)
 
@@ -270,13 +290,17 @@ function planarcontract!(
     )
     # special case only defined for contracting all 4 indices of B (2 contracted + 2 open)
     length.(pB) == (2, 2) ||
-        return planarcontract!(C, A, pA, TensorMap(B), pB, pAB, α, β, backend, allocator)
+        return _with_materialized_braiding(B, allocator) do Bm
+            planarcontract!(C, A, pA, Bm, pB, pAB, α, β, backend, allocator)
+        end
 
     pA′, pB′, pAB′ = planar_contract_indices(A, pA, B, pB, pAB)
     # a destination that needs an additional transposition is left to the generic
     # implementation: the braid below would resolve the cyclic move as crossings
     _isdirectoutput(pAB′, length(pA′[1])) ||
-        return planarcontract!(C, A, pA, TensorMap(B), pB, pAB, α, β, backend, allocator)
+        return _with_materialized_braiding(B, allocator) do Bm
+            planarcontract!(C, A, pA, Bm, pB, pAB, α, β, backend, allocator)
+        end
 
     spacecheck_contract(C, A, pA′, false, B, pB′, false, pAB′)
 
@@ -332,7 +356,7 @@ function planarcontract!(
         pAB::Index2Tuple,
         α::Number, β::Number, backend, allocator
     )
-    return planarcontract!(
-        C, A, pA, TensorMap(B), pB, pAB, α, β, backend, allocator
-    )
+    return _with_materialized_braiding(B, allocator) do Bm
+        planarcontract!(C, A, pA, Bm, pB, pAB, α, β, backend, allocator)
+    end
 end

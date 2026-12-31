@@ -168,14 +168,34 @@ function MAK.truncate(
     return (Ũ, S̃, Ṽᴴ), inds
 end
 
+function _extend_singular_values(S::AbstractTensorMap, V::ElementarySpace)
+    extended_S = zerovector!(SectorVector{eltype(S), sectortype(S), storagetype(S)}(undef, V))
+    rel_ext = _blockview_releasable(extended_S)
+    try
+        _foreachblock(S) do c, (b,)
+            be = _blockview(extended_S, c)
+            try
+                copyto!(be, diagview(b)) # copyto! since `b` might be shorter
+            finally
+                rel_ext && _release_blockview!(be)
+            end
+        end
+    catch
+        _has_releasable_storage(parent(extended_S)) && _release_owned_storage!(parent(extended_S))
+        rethrow()
+    end
+    return extended_S
+end
+
 function MAK.truncate(
         ::typeof(left_null!), (U, S)::NTuple{2, AbstractTensorMap}, strategy::TruncationStrategy
     )
-    extended_S = zerovector!(SectorVector{eltype(S), sectortype(S), storagetype(S)}(undef, fuse(codomain(U))))
-    for (c, b) in blocks(S)
-        copyto!(extended_S[c], diagview(b)) # copyto! since `b` might be shorter
+    extended_S = _extend_singular_values(S, fuse(codomain(U)))
+    inds = try
+        MAK.findtruncated(extended_S, strategy)
+    finally
+        _has_releasable_storage(parent(extended_S)) && _release_owned_storage!(parent(extended_S))
     end
-    inds = MAK.findtruncated(extended_S, strategy)
     V_truncated = truncate_space(space(S, 1), inds)
     Ũ = similar(U, codomain(U) ← V_truncated)
     truncate_domain!(Ũ, U, inds)
@@ -184,11 +204,12 @@ end
 function MAK.truncate(
         ::typeof(right_null!), (S, Vᴴ)::NTuple{2, AbstractTensorMap}, strategy::TruncationStrategy
     )
-    extended_S = zerovector!(SectorVector{eltype(S), sectortype(S), storagetype(S)}(undef, fuse(domain(Vᴴ))))
-    for (c, b) in blocks(S)
-        copyto!(extended_S[c], diagview(b)) # copyto! since `b` might be shorter
+    extended_S = _extend_singular_values(S, fuse(domain(Vᴴ)))
+    inds = try
+        MAK.findtruncated(extended_S, strategy)
+    finally
+        _has_releasable_storage(parent(extended_S)) && _release_owned_storage!(parent(extended_S))
     end
-    inds = MAK.findtruncated(extended_S, strategy)
     V_truncated = truncate_space(dual(space(S, 2)), inds)
     Ṽᴴ = similar(Vᴴ, V_truncated ← domain(Vᴴ))
     truncate_codomain!(Ṽᴴ, Vᴴ, inds)
