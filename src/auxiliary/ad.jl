@@ -22,13 +22,16 @@ end
 
 # Pullback temporaries follow the TensorOperations allocator contract: `f(tmp)` runs on
 # `tmp = tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)`, which is freed afterwards.
-function _with_pullback_temp(f, TC, A, pA, conjA, allocator)
+function _with_pullback_temp(f::F, ::Type{TC}, A, pA, conjA, allocator) where {F, TC}
     cp = TO.allocator_checkpoint!(allocator)
-    tmp = TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
     try
-        return f(tmp)
+        tmp = TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
+        try
+            return f(tmp)
+        finally
+            TO.tensorfree!(tmp, allocator)
+        end
     finally
-        TO.tensorfree!(tmp, allocator)
         TO.allocator_reset!(allocator, cp)
     end
 end

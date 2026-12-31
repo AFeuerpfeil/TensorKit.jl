@@ -222,15 +222,17 @@ end
         q::Const{<:Index2Tuple},
         α::Annotation{<:Number},
         β::Annotation{<:Number},
-        backend::Annotation
+        backend::Annotation,
+        allocator::Annotation
     ) where {RT}
     Ccache = isa(β, Const) || is_inactive(config, C) ? nothing : copy(C.val)
     At = if !isa(α, Const)
-        At = TO.tensortrace(A.val, p.val, q.val, false, One(), backend.val)
+        At = TO.tensoralloc_add(scalartype(A.val), A.val, p.val, false, Val(false))
+        TensorKit.trace_permute!(At, A.val, p.val, q.val, One(), Zero(), backend.val, allocator.val)
         add!(C.val, At, α.val, β.val)
         At
     else
-        TensorKit.trace_permute!(C.val, A.val, p.val, q.val, α.val, β.val, backend.val)
+        TensorKit.trace_permute!(C.val, A.val, p.val, q.val, α.val, β.val, backend.val, allocator.val)
         nothing
     end
     primal = EnzymeRules.needs_primal(config) ? C.val : nothing
@@ -249,7 +251,8 @@ end
         q::Const{<:Index2Tuple},
         α::Annotation{<:Number},
         β::Annotation{<:Number},
-        backend::Annotation
+        backend::Annotation,
+        allocator::Annotation
     ) where {RT}
     Cval, At = cache
     if !is_inactive(config, A) && !is_inactive(config, C)
@@ -258,7 +261,7 @@ end
     Δα = pullback_dα(α, C, At)
     Δβ = pullback_dβ(β, C, Cval)
     !is_inactive(config, C) && pullback_dC!(C.dval, β.val)
-    return nothing, nothing, nothing, nothing, Δα, Δβ, nothing
+    return nothing, nothing, nothing, nothing, Δα, Δβ, nothing, nothing
 end
 
 @noinline function EnzymeRules.forward(
@@ -271,19 +274,21 @@ end
         q::Annotation{<:Index2Tuple},
         α::Annotation{<:Number},
         β::Annotation{<:Number},
-        backend::Annotation
+        backend::Annotation,
+        allocator::Annotation
     ) where {RT}
     # ΔC′ = ΔC*β + C*Δβ + tr(A)*Δα + tr(ΔA)*α
+    ba = (backend.val, allocator.val)
     if !isa(C, Const)
         if isa(β, Const)
             scale!(C.dval, β.val)
         else
             add!(C.dval, C.val, β.dval, β.val)
         end
-        !isa(α, Const) && TensorKit.trace_permute!(C.dval, A.val, p.val, q.val, α.dval, One(), backend.val)
-        !isa(A, Const) && TensorKit.trace_permute!(C.dval, A.dval, p.val, q.val, α.val, One(), backend.val)
+        !isa(α, Const) && TensorKit.trace_permute!(C.dval, A.val, p.val, q.val, α.dval, One(), ba...)
+        !isa(A, Const) && TensorKit.trace_permute!(C.dval, A.dval, p.val, q.val, α.val, One(), ba...)
     end
-    TensorKit.trace_permute!(C.val, A.val, p.val, q.val, α.val, β.val, backend.val)
+    TensorKit.trace_permute!(C.val, A.val, p.val, q.val, α.val, β.val, ba...)
     if EnzymeRules.needs_primal(config) && EnzymeRules.needs_shadow(config)
         return C
     elseif EnzymeRules.needs_primal(config)

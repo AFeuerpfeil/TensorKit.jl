@@ -125,17 +125,9 @@ function TO.tensortrace!(
     )
     p_can = _canonicalize(p, C)
     if conjA
-        if allocator isa TO.DefaultAllocator
-            trace_permute!(C, adjoint(A), adjointtensorindices(A, p_can), adjointtensorindices(A, q), α, β, backend)
-        else
-            trace_permute!(C, adjoint(A), adjointtensorindices(A, p_can), adjointtensorindices(A, q), α, β, backend, allocator)
-        end
+        trace_permute!(C, adjoint(A), adjointtensorindices(A, p_can), adjointtensorindices(A, q), α, β, backend, allocator)
     else
-        if allocator isa TO.DefaultAllocator
-            trace_permute!(C, A, p_can, q, α, β, backend)
-        else
-            trace_permute!(C, A, p_can, q, α, β, backend, allocator)
-        end
+        trace_permute!(C, A, p_can, q, α, β, backend, allocator)
     end
     return C
 end

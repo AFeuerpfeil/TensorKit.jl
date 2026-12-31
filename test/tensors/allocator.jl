@@ -378,27 +378,43 @@ end
         TO.tensortrace!(Cref, A, p, q, false, 1.0, 0.0, TO.DefaultBackend(), TO.DefaultAllocator())
 
         # TO.tensortrace! (conjA = false and true)
+        fill!(C, NaN)
         fa = TraceForwardAllocator(0)
         TO.tensortrace!(C, A, p, q, false, 1.0, 0.0, TO.DefaultBackend(), fa)
         @test fa.seen > 0
         @test C ≈ Cref
 
-        Cconj = similar(A, V' ← V')
+        Cconj_ref = similar(A, V' ← V')
+        TO.tensortrace!(Cconj_ref, A, p, q, true, 1.0, 0.0, TO.DefaultBackend(), TO.DefaultAllocator())
+        Cconj = similar(Cconj_ref)
+        fill!(Cconj, NaN)
         fa.seen = 0
         TO.tensortrace!(Cconj, A, p, q, true, 1.0, 0.0, TO.DefaultBackend(), fa)
         @test fa.seen > 0
+        @test Cconj ≈ Cconj_ref
 
         # Bosonic planartrace!
+        fill!(C, NaN)
         fa.seen = 0
         planartrace!(C, A, p, q, 1.0, 0.0, TO.DefaultBackend(), fa)
         @test fa.seen > 0
         @test C ≈ Cref
 
         # Direct trace_permute!
+        fill!(C, NaN)
         fa.seen = 0
         TensorKit.trace_permute!(C, A, p, q, 1.0, 0.0, TO.DefaultBackend(), fa)
         @test fa.seen > 0
         @test C ≈ Cref
+    end
+
+    # _with_pullback_temp checkpoint/free balance on allocation failure
+    let A = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            TensorKit._with_pullback_temp(Float64, A, ((1,), (2,)), false, alloc) do tmp
+                @test space(tmp) == space(A)
+            end
+        end
     end
 end
 

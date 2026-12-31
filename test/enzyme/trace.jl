@@ -108,10 +108,11 @@ TAs = is_ci ? (Duplicated,) : (Const, Duplicated)
             end
         end
     end
-    @timedtestset "tensortrace! AD rule interception (conjA=false/true)" begin
+    @timedtestset "tensortrace! AD rule interception (conjA=false/true, allocators)" begin
         V = ℂ^2
         p, q = ((1,), (3,)), ((2,), (4,))
-        for conjA in (false, true), T in eltypes
+        allocators = (TensorOperations.DefaultAllocator(), TensorOperations.BufferAllocator())
+        for conjA in (false, true), T in eltypes, alloc in allocators
             A = randn(T, V ⊗ V ← V ⊗ V)
             C = randn!(TensorOperations.tensoralloc_add(T, A, p, conjA, Val(false)))
             α, β = randn(T), randn(T)
@@ -120,9 +121,30 @@ TAs = is_ci ? (Duplicated,) : (Const, Duplicated)
                 (copy(C), Duplicated), (A, Duplicated), (p, Const), (q, Const),
                 (conjA, Const), (α, Active), (β, Active),
                 (TensorOperations.DefaultBackend(), Const),
-                (TensorOperations.DefaultAllocator(), Const);
+                (alloc, Const);
                 atol = default_tol(T), rtol = default_tol(T),
-                testset_name = "tensortrace! reverse conjA=$conjA ($T)",
+                testset_name = "tensortrace! reverse conjA=$conjA ($T, $(typeof(alloc)))",
+            )
+        end
+        let A = randn(ComplexF64, V ⊗ V ← V ⊗ V), p = p, q = q
+            C = randn!(TensorOperations.tensoralloc_add(ComplexF64, A, p, false, Val(false)))
+            α, β = randn(ComplexF64), randn(ComplexF64)
+            alloc = TensorOperations.BufferAllocator()
+            EnzymeTestUtils.test_reverse(
+                TensorKit.trace_permute!, Duplicated,
+                (copy(C), Duplicated), (A, Duplicated), (p, Const), (q, Const),
+                (α, Active), (β, Active),
+                (TensorOperations.DefaultBackend(), Const), (alloc, Const);
+                atol = default_tol(ComplexF64), rtol = default_tol(ComplexF64),
+                testset_name = "trace_permute! 8-arg reverse (BufferAllocator)",
+            )
+            EnzymeTestUtils.test_forward(
+                TensorKit.trace_permute!, Duplicated,
+                (copy(C), Duplicated), (A, Duplicated), (p, Const), (q, Const),
+                (α, Duplicated), (β, Duplicated),
+                (TensorOperations.DefaultBackend(), Const), (alloc, Const);
+                atol = default_tol(ComplexF64), rtol = default_tol(ComplexF64),
+                testset_name = "trace_permute! 8-arg forward (BufferAllocator)",
             )
         end
     end

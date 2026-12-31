@@ -133,23 +133,12 @@ LinearAlgebra.dot(v1::SectorVector, v2::SectorVector) = inner(v1, v2)
 
 function LinearAlgebra.norm(v::SectorVector, p::Real = 2)
     init = float(zero(real(scalartype(v))))
+    p == Inf && return maximum(abs, parent(v); init)
     if FusionStyle(sectortype(v)) isa UniqueFusion
-        return p == Inf ? maximum(abs, parent(v); init) :
-            p > 0 ? norm(parent(v), p) :
+        return p > 0 ? norm(parent(v), p) :
             throw(ArgumentError("Norm with non-positive p is not defined for `SectorVector`"))
     elseif _blockview_releasable(v)
-        if p == Inf
-            acc = init
-            for (_, r) in pairs(v.structure)
-                b = _make_block_vec(v.data, r)
-                try
-                    acc = max(acc, oftype(init, maximum(abs, b; init)))
-                finally
-                    _release_blockview!(b)
-                end
-            end
-            return acc
-        elseif p > 0
+        if p > 0
             np = init
             for (c, r) in pairs(v.structure)
                 b = _make_block_vec(v.data, r)

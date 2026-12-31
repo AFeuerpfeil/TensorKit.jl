@@ -104,4 +104,20 @@ eltypes = (Float64, ComplexF64)
             )
         end
     end
+
+    symmetricbraiding && @timedtestset "trace_permute! (non-default allocator)" begin
+        k1, k2 = 1, 1
+        V1 = (first(V),)
+        V2 = (first(V),)
+        p, q = ((1,), ()), ((2,), (3,))
+        A = randn(T, V1[1] ⊗ V2[1] ← V2[1])
+        α, β = randn(T), randn(T)
+        C = randn!(TensorOperations.tensoralloc_add(T, A, p, false, Val(false)))
+        alloc = TensorOperations.ManualAllocator()
+        Mooncake.TestUtils.test_rule(
+            rng, TensorKit.trace_permute!, C, A, p, q, α, β,
+            TensorOperations.DefaultBackend(), alloc;
+            atol, rtol
+        )
+    end
 end

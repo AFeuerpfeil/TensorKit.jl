@@ -111,13 +111,48 @@ end
         Any,
     }
 )
+@is_primitive(
+    DefaultCtx,
+    Tuple{
+        typeof(TensorKit.trace_permute!),
+        AbstractTensorMap,
+        AbstractTensorMap, Index2Tuple, Index2Tuple,
+        Number, Number,
+        Any, Any,
+    }
+)
+
+function Mooncake.rrule!!(
+        f::CoDual{typeof(TensorKit.trace_permute!)},
+        C_ΔC::CoDual{<:AbstractTensorMap},
+        A_ΔA::CoDual{<:AbstractTensorMap}, p_Δp::CoDual{<:Index2Tuple}, q_Δq::CoDual{<:Index2Tuple},
+        α_Δα::CoDual{<:Number}, β_Δβ::CoDual{<:Number},
+        backend_Δbackend::CoDual
+    )
+    ret, pb = Mooncake.rrule!!(
+        f, C_ΔC, A_ΔA, p_Δp, q_Δq, α_Δα, β_Δβ, backend_Δbackend, zero_fcodual(TO.DefaultAllocator())
+    )
+    return ret, Δ -> Base.front(pb(Δ))
+end
+
+function Mooncake.frule!!(
+        f::Dual{typeof(TensorKit.trace_permute!)},
+        C_ΔC::Dual{<:AbstractTensorMap},
+        A_ΔA::Dual{<:AbstractTensorMap}, p_Δp::Dual{<:Index2Tuple}, q_Δq::Dual{<:Index2Tuple},
+        α_Δα::Dual{<:Number}, β_Δβ::Dual{<:Number},
+        backend_Δbackend::Dual
+    )
+    return Mooncake.frule!!(
+        f, C_ΔC, A_ΔA, p_Δp, q_Δq, α_Δα, β_Δβ, backend_Δbackend, Dual(TO.DefaultAllocator(), NoTangent())
+    )
+end
 
 function Mooncake.rrule!!(
         ::CoDual{typeof(TensorKit.trace_permute!)},
         C_ΔC::CoDual{<:AbstractTensorMap},
         A_ΔA::CoDual{<:AbstractTensorMap}, p_Δp::CoDual{<:Index2Tuple}, q_Δq::CoDual{<:Index2Tuple},
         α_Δα::CoDual{<:Number}, β_Δβ::CoDual{<:Number},
-        backend_Δbackend::CoDual
+        backend_Δbackend::CoDual, allocator_Δallocator::CoDual
     )
     # prepare arguments
     C, ΔC = arrayify(C_ΔC)
@@ -125,16 +160,17 @@ function Mooncake.rrule!!(
     p = primal(p_Δp)
     q = primal(q_Δq)
     α, β = primal.((α_Δα, β_Δβ))
-    backend = primal(backend_Δbackend)
+    backend, allocator = primal.((backend_Δbackend, allocator_Δallocator))
 
     # primal call
     C_cache = copy(C)
     At = if _needs_tangent(α)
-        tmp = TO.tensortrace(A, p, q, false, One(), backend)
+        tmp = TO.tensoralloc_add(scalartype(A), A, p, false, Val(false))
+        TensorKit.trace_permute!(tmp, A, p, q, One(), Zero(), backend, allocator)
         add!(C, tmp, α, β)
         tmp
     else
-        TensorKit.trace_permute!(C, A, p, q, α, β, backend)
+        TensorKit.trace_permute!(C, A, p, q, α, β, backend, allocator)
         nothing
     end
 
@@ -149,7 +185,7 @@ function Mooncake.rrule!!(
 
         return NoRData(),
             NoRData(), NoRData(), NoRData(), NoRData(),
-            Δαr, Δβr, NoRData()
+            Δαr, Δβr, NoRData(), NoRData()
     end
 
     return C_ΔC, trace_permute_pullback
@@ -160,7 +196,7 @@ function Mooncake.frule!!(
         C_ΔC::Dual{<:AbstractTensorMap},
         A_ΔA::Dual{<:AbstractTensorMap}, p_Δp::Dual{<:Index2Tuple}, q_Δq::Dual{<:Index2Tuple},
         α_Δα::Dual{<:Number}, β_Δβ::Dual{<:Number},
-        backend_Δbackend::Dual
+        backend_Δbackend::Dual, allocator_Δallocator::Dual
     )
     # prepare arguments
     C, ΔC = arrayify(C_ΔC)
@@ -169,7 +205,7 @@ function Mooncake.frule!!(
     q = primal(q_Δq)
     α, Δα = extract(α_Δα)
     β, Δβ = extract(β_Δβ)
-    backend = primal(backend_Δbackend)
+    backend, allocator = primal.((backend_Δbackend, allocator_Δallocator))
 
     # dD = dα * tr(A) + α * tr(dA) + dβ * C + β * dC
     # dC1 = dβ * C + β * dC
@@ -179,10 +215,10 @@ function Mooncake.frule!!(
         add!(ΔC, C, Δβ, β)
     end
     if !isa(Δα, NoTangent)
-        TensorKit.trace_permute!(ΔC, A, p, q, Δα, One(), backend)
+        TensorKit.trace_permute!(ΔC, A, p, q, Δα, One(), backend, allocator)
     end
-    TensorKit.trace_permute!(ΔC, ΔA, p, q, α, One(), backend)
-    TensorKit.trace_permute!(C, A, p, q, α, β, backend)
+    TensorKit.trace_permute!(ΔC, ΔA, p, q, α, One(), backend, allocator)
+    TensorKit.trace_permute!(C, A, p, q, α, β, backend, allocator)
     return C_ΔC
 end
 
