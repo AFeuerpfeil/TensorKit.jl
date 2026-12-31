@@ -380,7 +380,7 @@ end
         TO.tensorfree!(N_nt, cu_alloc)
 
         # TruncationStrategy path (TK-07): exercises `_extend_singular_values` + eager free
-        N_tr = left_null(A; alg = :svd, trunc = trunctol(; atol = 1e-6))
+        N_tr = left_null(A; alg = :svd, trunc = trunctol(; atol = 1e-6, keep_below = true))
         @test isisometric(N_tr)
         @test norm(N_tr' * A) ≈ 0 atol = 1e-5 * max(norm(A), 1.0)
         @test A.data.data.rc.count[] == 1
@@ -404,7 +404,7 @@ end
         @test Nᴴ_nt.data.data.rc.count[] == 1
         TO.tensorfree!(Nᴴ_nt, cu_alloc)
 
-        Nᴴ_tr = right_null(B; alg = :svd, trunc = trunctol(; atol = 1e-6))
+        Nᴴ_tr = right_null(B; alg = :svd, trunc = trunctol(; atol = 1e-6, keep_below = true))
         @test isisometric(Nᴴ_tr; side = :right)
         @test norm(B * Nᴴ_tr') ≈ 0 atol = 1e-5 * max(norm(B), 1.0)
         @test B.data.data.rc.count[] == 1
