@@ -534,8 +534,8 @@ end
     # `used_memory` must stay flat across repeated calls with GC disabled: each call frees
     # its internal input copy / singular values / norm scratch eagerly.
     function _leaked_bytes(f, t; n = 4)
-        f(t); CUDA.synchronize()                       # warmup (compile + cuSOLVER handles)
-        GC.gc(true); CUDA.reclaim(); CUDA.synchronize() # settle pool before sampling u0
+        GC.gc(true); CUDA.reclaim(); CUDA.synchronize() # settle pool, then re-warm so
+        f(t); CUDA.synchronize()                        # lazily (re)allocated workspaces precede u0
         u0 = CUDA.used_memory()
         GC.enable(false)
         try
