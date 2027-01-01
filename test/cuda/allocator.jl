@@ -534,7 +534,8 @@ end
     # `used_memory` must stay flat across repeated calls with GC disabled: each call frees
     # its internal input copy / singular values / norm scratch eagerly.
     function _leaked_bytes(f, t; n = 4)
-        f(t); CUDA.synchronize(); GC.gc(true)           # warmup (compile + cuSOLVER handles)
+        f(t); CUDA.synchronize()                       # warmup (compile + cuSOLVER handles)
+        GC.gc(true); CUDA.reclaim(); CUDA.synchronize() # settle pool before sampling u0
         u0 = CUDA.used_memory()
         GC.enable(false)
         try
@@ -549,6 +550,7 @@ end
     end
     _free_vals(v) = (CUDA.unsafe_free!(parent(v)); nothing)
     _free_t(r) = (CUDA.unsafe_free!((r isa AdjointTensorMap ? parent(r) : r).data); nothing)
+    cu_alloc_l = TO.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
     Vu = U1Space(0 => 24, 1 => 20, -1 => 20)
     Vs = Vect[SU2Irrep](0 => 6, 1 // 2 => 8, 1 => 4)
     for V in (Vu, Vs)
@@ -563,13 +565,16 @@ end
             @test _leaked_bytes(_free_t ∘ normalize, x) <= 0
         end
         for x in (t, t')
-            @test _leaked_bytes(_free_vals ∘ LinearAlgebra.svdvals, x) < sz
-            @test _leaked_bytes(_free_vals ∘ LinearAlgebra.eigvals, x) < sz
+            @test _leaked_bytes(_free_vals ∘ LinearAlgebra.svdvals, x) < 1024
+            @test _leaked_bytes(_free_vals ∘ LinearAlgebra.eigvals, x) < 1024
         end
         @test _leaked_bytes(isposdef, p) < sz
         tcpu = TensorMap(Array(t.data), space(t))
         @test rank(t) == rank(tcpu) == rank(t')
         @test cond(t) ≈ cond(tcpu)
         @test parent(LinearAlgebra.svdvals(t)) ≈ CuArray(parent(LinearAlgebra.svdvals(tcpu)))
+        TO.tensorfree!(t, cu_alloc_l)
+        TO.tensorfree!(p, cu_alloc_l)
+        TO.tensorfree!(d, cu_alloc_l)
     end
 end

@@ -706,9 +706,10 @@ TensorKit._nrm2!(out::AnyGPUVector, x::LinearAlgebra.Diagonal{<:Any, <:AnyGPUVec
 function _device_norm2(t::Union{GPUTensorMap, GPUDiagonalTensorMap})
     InnerProductStyle(t) === EuclideanInnerProduct() || TensorKit.throw_invalid_innerproduct(:norm)
     out = similar(t.data, float(real(scalartype(t))), 1)
-    FusionStyle(sectortype(t)) isa UniqueFusion && return TensorKit._nrm2!(out, t.data)
-    nb = similar(out)
+    nb = nothing
     try
+        FusionStyle(sectortype(t)) isa UniqueFusion && return TensorKit._nrm2!(out, t.data)
+        nb = similar(out)
         fill!(out, zero(eltype(out)))
         TensorKit._foreachblock(t) do c, (b,)
             out .+= dim(c) .* abs2.(TensorKit._nrm2!(nb, b))
@@ -718,7 +719,7 @@ function _device_norm2(t::Union{GPUTensorMap, GPUDiagonalTensorMap})
         GPUArrays.unsafe_free!(out)
         rethrow()
     finally
-        GPUArrays.unsafe_free!(nb)
+        nb === nothing || GPUArrays.unsafe_free!(nb)
     end
 end
 
@@ -734,14 +735,14 @@ function LinearAlgebra.normalize!(t::Union{GPUTensorMap, GPUDiagonalTensorMap}, 
 end
 function LinearAlgebra.normalize(t::Union{GPUTensorMap, GPUDiagonalTensorMap}, p::Real = 2)
     p == 2 || return scale(t, inv(norm(t, p)))
-    tdst = similar(t, float(scalartype(t)))
     n = _device_norm2(t)
     try
+        tdst = similar(t, float(scalartype(t)))
         tdst.data .= t.data ./ n
+        return tdst
     finally
         GPUArrays.unsafe_free!(n)
     end
-    return tdst
 end
 function LinearAlgebra.normalize!(t::AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:GPUTensorMap}, p::Real = 2)
     normalize!(parent(t), p)
