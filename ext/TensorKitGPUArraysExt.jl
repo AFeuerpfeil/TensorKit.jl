@@ -50,50 +50,56 @@ function MatrixAlgebraKit.findtruncated(
         values::GPUSectorVector, strategy::MatrixAlgebraKit.TruncationByOrder
     )
     I = sectortype(values)
-
-    dims = similar(values, Base.promote_op(dim, I))
-    for (c, v) in pairs(dims)
-        fill!(v, dim(c))
-    end
-
     isempty(parent(values)) && return similar(values, Bool)
 
-    perm = sortperm(parent(values); strategy.by, strategy.rev)
-    cumulative_dim = cumsum(Base.permute!(parent(dims), perm))
+    dims = similar(values, Base.promote_op(dim, I))
+    perm = cumulative_dim = nothing
+    try
+        for (c, v) in pairs(dims)
+            fill!(v, dim(c))
+        end
+        perm = sortperm(parent(values); strategy.by, strategy.rev)
+        cumulative_dim = cumsum(Base.permute!(parent(dims), perm))
 
-    result = similar(values, Bool)
-    parent(result)[perm] .= cumulative_dim .<= strategy.howmany
-    foreach(GPUArrays.unsafe_free!, (parent(dims), perm, cumulative_dim))
-    return result
+        result = similar(values, Bool)
+        parent(result)[perm] .= cumulative_dim .<= strategy.howmany
+        return result
+    finally
+        _free_scratch!(parent(dims), perm, cumulative_dim)
+    end
 end
+
+_free_scratch!(xs...) = foreach(x -> x === nothing || GPUArrays.unsafe_free!(x), xs)
 
 function MatrixAlgebraKit.findtruncated(
         values::GPUSectorVector, strategy::MatrixAlgebraKit.TruncationByError
     )
     (isfinite(strategy.p) && strategy.p > 0) ||
         throw(ArgumentError(lazy"p-norm with p = $(strategy.p) is currently not supported."))
+    isempty(parent(values)) && return similar(values, Bool)
     ϵᵖmax = max(strategy.atol^strategy.p, strategy.rtol^strategy.p * norm(values, strategy.p))
     ϵᵖ = similar(values, typeof(ϵᵖmax))
-
-    # dimensions are all 1 so no need to account for weight
-    if FusionStyle(sectortype(values)) isa UniqueFusion
-        parent(ϵᵖ) .= abs.(parent(values)) .^ strategy.p
-    else
-        for (c, v) in pairs(values)
-            v′ = ϵᵖ[c]
-            v′ .= abs.(v) .^ strategy.p .* dim(c)
+    perm = cumulative_err = nothing
+    try
+        # dimensions are all 1 so no need to account for weight
+        if FusionStyle(sectortype(values)) isa UniqueFusion
+            parent(ϵᵖ) .= abs.(parent(values)) .^ strategy.p
+        else
+            for (c, v) in pairs(values)
+                v′ = ϵᵖ[c]
+                v′ .= abs.(v) .^ strategy.p .* dim(c)
+            end
         end
+
+        perm = sortperm(parent(values); by = abs, rev = false)
+        cumulative_err = cumsum(Base.permute!(parent(ϵᵖ), perm))
+
+        result = similar(values, Bool)
+        parent(result)[perm] .= cumulative_err .> ϵᵖmax
+        return result
+    finally
+        _free_scratch!(parent(ϵᵖ), perm, cumulative_err)
     end
-
-    isempty(parent(values)) && return similar(values, Bool)
-
-    perm = sortperm(parent(values); by = abs, rev = false)
-    cumulative_err = cumsum(Base.permute!(parent(ϵᵖ), perm))
-
-    result = similar(values, Bool)
-    parent(result)[perm] .= cumulative_err .> ϵᵖmax
-    foreach(GPUArrays.unsafe_free!, (parent(ϵᵖ), perm, cumulative_err))
-    return result
 end
 
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::S) where {S <: MatrixAlgebraKit.TruncationStrategy}
@@ -701,23 +707,40 @@ function _device_norm2(t::Union{GPUTensorMap, GPUDiagonalTensorMap})
     InnerProductStyle(t) === EuclideanInnerProduct() || TensorKit.throw_invalid_innerproduct(:norm)
     out = similar(t.data, float(real(scalartype(t))), 1)
     FusionStyle(sectortype(t)) isa UniqueFusion && return TensorKit._nrm2!(out, t.data)
-    fill!(out, zero(eltype(out)))
     nb = similar(out)
-    TensorKit._foreachblock(t) do c, (b,)
-        out .+= dim(c) .* abs2.(TensorKit._nrm2!(nb, b))
+    try
+        fill!(out, zero(eltype(out)))
+        TensorKit._foreachblock(t) do c, (b,)
+            out .+= dim(c) .* abs2.(TensorKit._nrm2!(nb, b))
+        end
+        return out .= sqrt.(out)
+    catch
+        GPUArrays.unsafe_free!(out)
+        rethrow()
+    finally
+        GPUArrays.unsafe_free!(nb)
     end
-    return out .= sqrt.(out)
 end
 
 function LinearAlgebra.normalize!(t::Union{GPUTensorMap, GPUDiagonalTensorMap}, p::Real = 2)
     p == 2 || return scale!(t, inv(norm(t, p)))
-    t.data ./= _device_norm2(t)
+    n = _device_norm2(t)
+    try
+        t.data ./= n
+    finally
+        GPUArrays.unsafe_free!(n)
+    end
     return t
 end
 function LinearAlgebra.normalize(t::Union{GPUTensorMap, GPUDiagonalTensorMap}, p::Real = 2)
     p == 2 || return scale(t, inv(norm(t, p)))
     tdst = similar(t, float(scalartype(t)))
-    tdst.data .= t.data ./ _device_norm2(t)
+    n = _device_norm2(t)
+    try
+        tdst.data .= t.data ./ n
+    finally
+        GPUArrays.unsafe_free!(n)
+    end
     return tdst
 end
 function LinearAlgebra.normalize!(t::AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:GPUTensorMap}, p::Real = 2)
@@ -881,10 +904,18 @@ function TensorKit.trace_transform_kernel!(
         device::DeviceTraceTransformer, α, β, backend, allocator, ntasks::Int
     )
     _tensormap(t) = t isa TensorMap ? t : copy!(similar(t, scalartype(t), space(t)), t)
-    tdst, tsrc = _tensormap(dst.t), _tensormap(src.t)
-    trace_transform_kernel!(tdst.data, tsrc.data, p, q, device, α, β, backend, allocator, ntasks)
-    tsrc === src.t || GPUArrays.unsafe_free!(tsrc.data)
-    tdst === dst.t || (copy!(dst.t, tdst); GPUArrays.unsafe_free!(tdst.data))
+    tdst = _tensormap(dst.t)
+    try
+        tsrc = _tensormap(src.t)
+        try
+            trace_transform_kernel!(tdst.data, tsrc.data, p, q, device, α, β, backend, allocator, ntasks)
+        finally
+            tsrc === src.t || GPUArrays.unsafe_free!(tsrc.data)
+        end
+        tdst === dst.t || copy!(dst.t, tdst)
+    finally
+        tdst === dst.t || GPUArrays.unsafe_free!(tdst.data)
+    end
     return nothing
 end
 

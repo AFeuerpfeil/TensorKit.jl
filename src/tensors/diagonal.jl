@@ -393,6 +393,7 @@ function TO.tensorfree!(t::DiagonalTensorMap, allocator = TO.DefaultAllocator())
     TO.tensorfree!(t.data, allocator)
     return nothing
 end
+_release_local!(t::DiagonalTensorMap) = _release_owned_storage!(t.data)
 
 # Linear Algebra and factorizations
 # ---------------------------------

@@ -343,20 +343,44 @@ end
 
 _default_rtol(t) = eps(real(float(scalartype(t)))) * min(dim(domain(t)), dim(codomain(t)))
 
+# Eagerly release the storage of a dead local temporary (no-op for CPU storage).
+_release_local!(t::TensorMap) = _release_owned_storage!(t.data)
+_release_local!(t::AdjointTensorMap) = _release_local!(parent(t))
+_release_local!(v::SectorVector) = _release_owned_storage!(parent(v))
+_release_local!(::Any) = nothing
+
+# Apply `f!` to the local copy `tcopy` of `t`, releasing `tcopy` afterwards.
+function _with_local_copy(f!, tcopy, t)
+    try
+        return f!(tcopy)
+    finally
+        tcopy === t || _release_local!(tcopy)
+    end
+end
+
+# `svd_vals(t)` without keeping the input copy alive until GC.
+_local_svd_vals(t::AbstractTensorMap) = _with_local_copy(
+    MatrixAlgebraKit.svd_vals!, MatrixAlgebraKit.copy_input(MatrixAlgebraKit.svd_vals, t), t
+)
+
 function LinearAlgebra.rank(
         t::AbstractTensorMap;
         atol::Real = 0, rtol::Real = atol > 0 ? 0 : _default_rtol(t)
     )
     r = zero(dimscalartype(sectortype(t)))
     iszero(dim(t)) && return r
-    S = MatrixAlgebraKit.svd_vals(t)
-    tol = max(atol, rtol * maximum(parent(S)))
-    for (c, b) in pairs(S)
-        if !isempty(b)
-            r += dim(c) * count(>(tol), b)
+    S = _local_svd_vals(t)
+    try
+        tol = max(atol, rtol * maximum(parent(S)))
+        for (c, b) in pairs(S)
+            if !isempty(b)
+                r += dim(c) * count(>(tol), b)
+            end
         end
+        return r
+    finally
+        _release_local!(S)
     end
-    return r
 end
 
 function LinearAlgebra.cond(t::AbstractTensorMap, p::Real = 2)
@@ -366,9 +390,12 @@ function LinearAlgebra.cond(t::AbstractTensorMap, p::Real = 2)
                 throw(SpaceMismatch("`cond` requires domain and codomain to be the same"))
             return zero(real(float(scalartype(t))))
         end
-        S = MatrixAlgebraKit.svd_vals(t)
-        maxS = maximum(parent(S))
-        minS = minimum(parent(S))
+        S = _local_svd_vals(t)
+        maxS, minS = try
+            maximum(parent(S)), minimum(parent(S))
+        finally
+            _release_local!(S)
+        end
         return iszero(maxS) ? oftype(maxS, Inf) : (maxS / minS)
     else
         throw(ArgumentError("cond currently only defined for p=2"))

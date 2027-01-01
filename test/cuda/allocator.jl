@@ -528,3 +528,49 @@ end
         TO.tensorfree!(d, cu_alloc)
     end
 end
+
+@timedtestset "Local device temporaries are released without GC (rank/cond/svdvals/eigvals/isposdef/normalize)" begin
+    # `used_memory` must stay flat across repeated calls with GC disabled: each call frees
+    # its internal input copy / singular values / norm scratch eagerly.
+    function _leaked_bytes(f, t; n = 4)
+        f(t); CUDA.synchronize(); GC.gc(true)           # warmup (compile + cuSOLVER handles)
+        u0 = CUDA.used_memory()
+        GC.enable(false)
+        try
+            for _ in 1:n
+                f(t)
+            end
+            CUDA.synchronize()
+        finally
+            GC.enable(true)
+        end
+        return Int64(CUDA.used_memory()) - Int64(u0)
+    end
+    _free_vals(v) = (CUDA.unsafe_free!(parent(v)); nothing)
+    _free_t(r) = (CUDA.unsafe_free!((r isa AdjointTensorMap ? parent(r) : r).data); nothing)
+    Vu = U1Space(0 => 24, 1 => 20, -1 => 20)
+    Vs = Vect[SU2Irrep](0 => 6, 1 // 2 => 8, 1 => 4)
+    for V in (Vu, Vs)
+        t = TensorMap(CUDA.randn(ComplexF64, dim(V ← V)), V ← V)
+        h = t + t'
+        p = t * t' + one(t)
+        d = DiagonalTensorMap(CUDA.rand(Float64, reduceddim(V)) .+ 1, V)
+        sz = sizeof(t.data)
+        for x in (t, t', d)
+            @test _leaked_bytes(rank, x) < sz
+            @test _leaked_bytes(cond, x) < sz
+            @test _leaked_bytes(normalize!, x) == 0
+            @test _leaked_bytes(_free_t ∘ normalize, x) == 0
+        end
+        for x in (t, t')
+            @test _leaked_bytes(_free_vals ∘ svdvals, x) < sz
+            @test _leaked_bytes(_free_vals ∘ eigvals, x) < sz
+        end
+        @test _leaked_bytes(isposdef, p) < sz
+        @test isposdef(p) && !isposdef(-p)
+        tcpu = TensorMap(Array(t.data), space(t))
+        @test rank(t) == rank(tcpu) == rank(t')
+        @test cond(t) ≈ cond(tcpu)
+        @test parent(svdvals(t)) ≈ CuArray(parent(svdvals(tcpu)))
+    end
+end

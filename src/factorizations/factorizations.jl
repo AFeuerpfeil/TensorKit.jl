@@ -12,7 +12,7 @@ using ..TensorKit: AdjointTensorMap, DictGradedSpace, SectorDict, SectorVector,
     _blockview_handle, _blockview_from_handle, _handle_releasable,
     _release_blockview!, one!,
     similar_diagonal, similarstoragetype
-using ..TensorKit: GLOBAL_TIMER
+using ..TensorKit: GLOBAL_TIMER, _with_local_copy
 using TimerOutputs: @timeit_debug
 
 using LinearAlgebra: LinearAlgebra, BlasFloat, Diagonal,
@@ -52,13 +52,13 @@ end
 
 function LinearAlgebra.eigvals(t::AbstractTensorMap; kwargs...)
     tcopy = copy_oftype(t, factorisation_scalartype(LinearAlgebra.eigen, t))
-    return LinearAlgebra.eigvals!(tcopy; kwargs...)
+    return _with_local_copy(x -> LinearAlgebra.eigvals!(x; kwargs...), tcopy, t)
 end
 LinearAlgebra.eigvals!(t::AbstractTensorMap; kwargs...) = eig_vals!(t)
 
 function LinearAlgebra.svdvals(t::AbstractTensorMap)
     tcopy = copy_oftype(t, factorisation_scalartype(svd_vals!, t))
-    return LinearAlgebra.svdvals!(tcopy)
+    return _with_local_copy(LinearAlgebra.svdvals!, tcopy, t)
 end
 LinearAlgebra.svdvals!(t::AbstractTensorMap) = svd_vals!(t)
 
@@ -104,7 +104,7 @@ function LinearAlgebra.checksquare(t::AbstractTensorMap)
 end
 
 function LinearAlgebra.isposdef(t::AbstractTensorMap)
-    return isposdef!(copy_oftype(t, factorisation_scalartype(isposdef, t)))
+    return _with_local_copy(isposdef!, copy_oftype(t, factorisation_scalartype(isposdef, t)), t)
 end
 function LinearAlgebra.isposdef!(t::AbstractTensorMap)
     domain(t) == codomain(t) ||
