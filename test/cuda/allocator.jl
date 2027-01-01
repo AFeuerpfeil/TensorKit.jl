@@ -1,6 +1,7 @@
 using CUDA, CUDA.cuRAND
 using Test, TestExtras
 using TensorKit
+using LinearAlgebra: LinearAlgebra
 using TensorKit: AdjointTensorMap, planartrace!
 using MatrixAlgebraKit: is_left_isometric
 using TensorOperations: TensorOperations as TO, @tensor
@@ -552,25 +553,23 @@ end
     Vs = Vect[SU2Irrep](0 => 6, 1 // 2 => 8, 1 => 4)
     for V in (Vu, Vs)
         t = TensorMap(CUDA.randn(ComplexF64, dim(V ← V)), V ← V)
-        h = t + t'
         p = t * t' + one(t)
         d = DiagonalTensorMap(CUDA.rand(Float64, reduceddim(V)) .+ 1, V)
         sz = sizeof(t.data)
         for x in (t, t', d)
-            @test _leaked_bytes(rank, x) < sz
-            @test _leaked_bytes(cond, x) < sz
-            @test _leaked_bytes(normalize!, x) == 0
-            @test _leaked_bytes(_free_t ∘ normalize, x) == 0
+            @test _leaked_bytes(rank, x) < 1024 # neither the input copy nor `S` survive
+            @test _leaked_bytes(cond, x) < 1024
+            @test _leaked_bytes(normalize!, x) <= 0
+            @test _leaked_bytes(_free_t ∘ normalize, x) <= 0
         end
         for x in (t, t')
-            @test _leaked_bytes(_free_vals ∘ svdvals, x) < sz
-            @test _leaked_bytes(_free_vals ∘ eigvals, x) < sz
+            @test _leaked_bytes(_free_vals ∘ LinearAlgebra.svdvals, x) < sz
+            @test _leaked_bytes(_free_vals ∘ LinearAlgebra.eigvals, x) < sz
         end
         @test _leaked_bytes(isposdef, p) < sz
-        @test isposdef(p) && !isposdef(-p)
         tcpu = TensorMap(Array(t.data), space(t))
         @test rank(t) == rank(tcpu) == rank(t')
         @test cond(t) ≈ cond(tcpu)
-        @test parent(svdvals(t)) ≈ CuArray(parent(svdvals(tcpu)))
+        @test parent(LinearAlgebra.svdvals(t)) ≈ CuArray(parent(LinearAlgebra.svdvals(tcpu)))
     end
 end

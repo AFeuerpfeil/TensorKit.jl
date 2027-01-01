@@ -372,9 +372,12 @@ function LinearAlgebra.rank(
     S = _local_svd_vals(t)
     try
         tol = max(atol, rtol * maximum(parent(S)))
-        for (c, b) in pairs(S)
-            if !isempty(b)
-                r += dim(c) * count(>(tol), b)
+        for c in blocksectors(S)
+            b = _blockview(S, c) # release derived GPU views so `S` stays solely owned
+            try
+                isempty(b) || (r += dim(c) * count(>(tol), b))
+            finally
+                _blockview_releasable(S) && _release_blockview!(b)
             end
         end
         return r
