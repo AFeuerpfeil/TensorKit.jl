@@ -617,7 +617,9 @@ end
     end
 
     # 2. `TensorKit.one!(::AnyGPUMatrix)` / `id` / `id!` / `isomorphism!` / `unitary!` / `isometry!` / `inv`
-    #    must keep `rc == 1` and free eagerly without GC.
+    #    must keep `rc == 1`, work on wrapped/non-contiguous GPU matrices with scalar indexing off,
+    #    and free eagerly without GC.
+    CUDA.allowscalar(false)
     for T in (Float32, ComplexF32, Float64, ComplexF64)
         V = U1Space(0 => 8, 1 => 6, -1 => 4)
         t_id = TensorKit.id(CuVector{T, CUDA.DeviceMemory}, V)
@@ -633,6 +635,27 @@ end
         @test t_id.data.data.rc.count[] == 0
         @test Int64(u0) - Int64(u1) >= sz
 
+        # `id!` and `one!(t')` (`AdjointTensorMap`)
+        t_mut = TensorMap(CUDA.randn(T, dim(V ← V)), V ← V)
+        TensorKit.id!(t_mut)
+        @test t_mut.data.data.rc.count[] == 1
+        @test Array(t_mut.data) == TensorKit.id(T, V).data
+        t_adj = TensorMap(CUDA.randn(T, dim(V ← V)), V ← V)
+        TensorKit.one!(t_adj')
+        @test t_adj.data.data.rc.count[] == 1
+        @test Array(t_adj.data) == TensorKit.id(T, V).data
+        TO.tensorfree!(t_mut, cu_alloc)
+        TO.tensorfree!(t_adj, cu_alloc)
+
+        # `inv` (calls `one!` on blocks)
+        t_inv_in = TensorMap(CUDA.randn(T, dim(V ← V)), V ← V)
+        t_inv_in_cpu = TensorMap(Array(t_inv_in.data), space(t_inv_in))
+        t_inv = inv(t_inv_in)
+        @test t_inv.data.data.rc.count[] == 1
+        @test Array(t_inv.data) ≈ inv(t_inv_in_cpu).data
+        TO.tensorfree!(t_inv, cu_alloc)
+        TO.tensorfree!(t_inv_in, cu_alloc)
+
         # Non-square isometry
         W_iso = V ⊗ (oneunit(V) ⊕ oneunit(V)) ← V
         w = TensorKit.isometry(CuVector{T, CUDA.DeviceMemory}, W_iso)
@@ -643,23 +666,58 @@ end
         TO.tensorfree!(w, cu_alloc)
         TO.tensorfree!(idV, cu_alloc)
 
-        # Isomorphism & unitary
+        # Isomorphism & unitary (with CPU parity)
         iso = TensorKit.isomorphism(CuVector{T, CUDA.DeviceMemory}, V ⊗ V, V ⊗ V)
         @test iso.data.data.rc.count[] == 1
+        @test Array(iso.data) == TensorKit.isomorphism(T, V ⊗ V, V ⊗ V).data
         TO.tensorfree!(iso, cu_alloc)
         uni = TensorKit.unitary(CuVector{T, CUDA.DeviceMemory}, V ⊗ V, V ⊗ V)
         @test uni.data.data.rc.count[] == 1
+        @test Array(uni.data) == TensorKit.unitary(T, V ⊗ V, V ⊗ V).data
         TO.tensorfree!(uni, cu_alloc)
 
-        # Empty-sector space & empty GPU matrix
+        # Empty-sector space & empty GPU matrices (`0×4` and `4×0`)
         Ve = U1Space(0 => 0, 1 => 4)
         te = TensorKit.id(CuVector{T, CUDA.DeviceMemory}, Ve)
         @test te.data.data.rc.count[] == 1
+        @test Array(te.data) == TensorKit.id(T, Ve).data
         TO.tensorfree!(te, cu_alloc)
-        b_empty = CUDA.zeros(T, 0, 4)
-        TensorKit.one!(b_empty)
-        @test b_empty.data.rc.count[] == 1
-        CUDA.unsafe_free!(b_empty)
+        for sz_e in ((0, 4), (4, 0))
+            b_empty = CUDA.zeros(T, sz_e...)
+            TensorKit.one!(b_empty)
+            @test b_empty.data.rc.count[] == 1
+            CUDA.unsafe_free!(b_empty)
+        end
+
+        # Wrapped & non-contiguous GPU matrices: Adjoint, Transpose, SubArray, wide (m < n)
+        M_wide = fill!(CuMatrix{T}(undef, 3, 5), T(2))
+        @test M_wide.data.rc.count[] == 1
+        TensorKit.one!(M_wide)
+        @test M_wide.data.rc.count[] == 1
+        @test Array(M_wide) == Matrix{T}(LinearAlgebra.I, 3, 5)
+        CUDA.unsafe_free!(M_wide)
+
+        M_adj = fill!(CuMatrix{T}(undef, 4, 3), T(2))
+        @test M_adj.data.rc.count[] == 1
+        TensorKit.one!(adjoint(M_adj))
+        @test M_adj.data.rc.count[] == 1
+        @test Array(adjoint(M_adj)) == Matrix{T}(LinearAlgebra.I, 3, 4)
+        CUDA.unsafe_free!(M_adj)
+
+        M_tr = fill!(CuMatrix{T}(undef, 4, 3), T(2))
+        @test M_tr.data.rc.count[] == 1
+        TensorKit.one!(transpose(M_tr))
+        @test M_tr.data.rc.count[] == 1
+        @test Array(transpose(M_tr)) == Matrix{T}(LinearAlgebra.I, 3, 4)
+        CUDA.unsafe_free!(M_tr)
+
+        M_sub = fill!(CuMatrix{T}(undef, 5, 5), T(2))
+        @test M_sub.data.rc.count[] == 1
+        V_sub = view(M_sub, 1:2, 1:2)
+        TensorKit.one!(V_sub)
+        @test M_sub.data.rc.count[] == 1
+        @test Array(V_sub) == Matrix{T}(LinearAlgebra.I, 2, 2)
+        CUDA.unsafe_free!(M_sub)
     end
 
     # 3. `exp!` / `sqrt` / `log` on Hermitian CuTensorMap: refcount hygiene + CPU parity

@@ -591,8 +591,8 @@ function Base.inv(t::AbstractTensorMap)
         throw(SpaceMismatch("codomain $cod and domain $dom are not isomorphic: no inverse"))
     T = float(scalartype(t))
     tinv = similar(t, T, dom ← cod)
-    for (c, b) in blocks(t)
-        binv = one!(block(tinv, c))
+    _foreachblock(t, tinv) do _, (b, binv)
+        one!(binv)
         ldiv!(lu(b), binv)
     end
     return tinv

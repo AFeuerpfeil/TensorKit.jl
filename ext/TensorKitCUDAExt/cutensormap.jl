@@ -179,7 +179,7 @@ for f in (:sqrt, :log, :asin, :acos, :acosh, :atanh, :acoth)
             try
                 copy!(bf, fb)
             finally
-                fb !== bf && CUDA.unsafe_free!(fb)
+                (fb !== bf && fb !== b) && CUDA.unsafe_free!(fb)
             end
         end
         return tf

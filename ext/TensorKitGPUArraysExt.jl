@@ -33,20 +33,40 @@ end
     return nothing
 end
 
-function TensorKit.one!(A::AnyGPUMatrix{T}) where {T}
+@kernel function _fill_diag_kernel!(A, val)
+    i = @index(Global, Linear)
+    @inbounds A[i, i] = val
+end
+
+function TensorKit.one!(A::AbstractGPUMatrix{T}) where {T}
     fill!(A, zero(T))
     m, n = size(A)
     k = min(m, n)
     if k > 0
-        # Use a 1D `SubArray` over a flat `derive` view rather than `diagview(A)` so the
-        # temporary derived vector is released immediately and `A`'s `DataRef` refcount stays 1.
-        flat = GPUArrays.derive(T, A, (length(A),), 0)
-        try
-            fill!(view(flat, 1:(m + 1):(1 + (k - 1) * (m + 1))), one(T))
-        finally
-            GPUArrays.unsafe_free!(flat)
+        if stride(A, 1) == 1 && stride(A, 2) == m
+            # Use a 1D `SubArray` over a flat `derive` view rather than `diagview(A)` so the
+            # temporary derived vector is released immediately and `A`'s `DataRef` refcount stays 1.
+            flat = GPUArrays.derive(T, A, (length(A),), 0)
+            try
+                fill!(view(flat, 1:(m + 1):(1 + (k - 1) * (m + 1))), one(T))
+            finally
+                GPUArrays.unsafe_free!(flat)
+            end
+        else
+            _fill_diag_kernel!(get_backend(A))(A, one(T); ndrange = k)
         end
     end
+    return A
+end
+
+function TensorKit.one!(A::AnyGPUMatrix{T}) where {T}
+    if (A isa LinearAlgebra.Adjoint || A isa LinearAlgebra.Transpose) && parent(A) isa AbstractMatrix
+        TensorKit.one!(parent(A))
+        return A
+    end
+    fill!(A, zero(T))
+    k = min(size(A, 1), size(A, 2))
+    k > 0 && _fill_diag_kernel!(get_backend(A))(A, one(T); ndrange = k)
     return A
 end
 
@@ -152,6 +172,7 @@ function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::M
 end
 
 function MatrixAlgebraKit.truncation_error!(values::GPUSectorVector, ind::AbstractVector{Bool})
+    ind_rel = TensorKit._blockview_releasable(ind)
     for (c, ind_c) in pairs(ind)
         try
             sector_vals = values[c]
@@ -161,7 +182,7 @@ function MatrixAlgebraKit.truncation_error!(values::GPUSectorVector, ind::Abstra
                 TensorKit._release_blockview!(sector_vals)
             end
         finally
-            TensorKit._release_blockview!(ind_c)
+            ind_rel && TensorKit._release_blockview!(ind_c)
         end
     end
     return norm(values)
