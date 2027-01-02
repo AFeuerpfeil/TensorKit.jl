@@ -66,12 +66,16 @@ function truncate_space(V::DictGradedSpace{I}, inds) where {I <: Sector}
 end
 
 function truncate_domain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds)
+    hdst = _blockview_handle(tdst)
+    hsrc = _blockview_handle(tsrc)
+    reldst = _handle_releasable(hdst)
+    relsrc = _handle_releasable(hsrc)
     for c in blocksectors(tdst)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        b = _blockview(tdst, c)
+        b = _blockview_from_handle(hdst, c)
         try
-            b′ = _blockview(tsrc, c)
+            b′ = _blockview_from_handle(hsrc, c)
             try
                 v = view(b′, :, ind)
                 try
@@ -85,21 +89,25 @@ function truncate_domain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds
                     end
                 end
             finally
-                _blockview_releasable(tsrc) && _release_blockview!(b′)
+                relsrc && _release_blockview!(b′)
             end
         finally
-            _blockview_releasable(tdst) && _release_blockview!(b)
+            reldst && _release_blockview!(b)
         end
     end
     return tdst
 end
 function truncate_codomain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, inds)
+    hdst = _blockview_handle(tdst)
+    hsrc = _blockview_handle(tsrc)
+    reldst = _handle_releasable(hdst)
+    relsrc = _handle_releasable(hsrc)
     for c in blocksectors(tdst)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        b = _blockview(tdst, c)
+        b = _blockview_from_handle(hdst, c)
         try
-            b′ = _blockview(tsrc, c)
+            b′ = _blockview_from_handle(hsrc, c)
             try
                 v = view(b′, ind, :)
                 try
@@ -113,21 +121,25 @@ function truncate_codomain!(tdst::AbstractTensorMap, tsrc::AbstractTensorMap, in
                     end
                 end
             finally
-                _blockview_releasable(tsrc) && _release_blockview!(b′)
+                relsrc && _release_blockview!(b′)
             end
         finally
-            _blockview_releasable(tdst) && _release_blockview!(b)
+            reldst && _release_blockview!(b)
         end
     end
     return tdst
 end
 function truncate_diagonal!(Ddst::DiagonalTensorMap, Dsrc::DiagonalTensorMap, inds)
+    hdst = _blockview_handle(Ddst)
+    hsrc = _blockview_handle(Dsrc)
+    reldst = _handle_releasable(hdst)
+    relsrc = _handle_releasable(hsrc)
     for c in blocksectors(Ddst)
         ind = get(inds, c, nothing)
         @assert !isnothing(ind)
-        b = _blockview(Ddst, c)
+        b = _blockview_from_handle(hdst, c)
         try
-            b′ = _blockview(Dsrc, c)
+            b′ = _blockview_from_handle(hsrc, c)
             try
                 bd = diagview(b′)
                 v = view(bd, ind)
@@ -142,10 +154,10 @@ function truncate_diagonal!(Ddst::DiagonalTensorMap, Dsrc::DiagonalTensorMap, in
                     end
                 end
             finally
-                _blockview_releasable(Dsrc) && _release_blockview!(b′)
+                relsrc && _release_blockview!(b′)
             end
         finally
-            _blockview_releasable(Ddst) && _release_blockview!(b)
+            reldst && _release_blockview!(b)
         end
     end
     return Ddst
