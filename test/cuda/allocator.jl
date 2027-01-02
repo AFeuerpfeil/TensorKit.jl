@@ -579,6 +579,11 @@ end
     end
 end
 
+function _with_disallowscalar(f)
+    gac = parentmodule(CUDA.allowscalar)
+    return task_local_storage(f, :ScalarIndexing, gac.ScalarDisallowed)
+end
+
 @timedtestset "GPU one!/id/isometry, findtruncated/truncation_error!, and exp!/sqrt/log refcount hygiene" begin
     cu_alloc = TO.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
 
@@ -619,8 +624,8 @@ end
     # 2. `TensorKit.one!(::AnyGPUMatrix)` / `id` / `id!` / `isomorphism!` / `unitary!` / `isometry!` / `inv`
     #    must keep `rc == 1`, work on wrapped/non-contiguous GPU matrices with scalar indexing off,
     #    and free eagerly without GC.
-    CUDA.allowscalar(false)
-    for T in (Float32, ComplexF32, Float64, ComplexF64)
+    _with_disallowscalar() do
+        for T in (Float32, ComplexF32, Float64, ComplexF64)
         V = U1Space(0 => 8, 1 => 6, -1 => 4)
         t_id = TensorKit.id(CuVector{T, CUDA.DeviceMemory}, V)
         CUDA.synchronize()
@@ -719,6 +724,7 @@ end
         @test Array(V_sub) == Matrix{T}(LinearAlgebra.I, 2, 2)
         CUDA.unsafe_free!(M_sub)
     end
+    end
 
     # 3. `exp!` / `sqrt` / `log` on Hermitian CuTensorMap: refcount hygiene + CPU parity
     Vh = U1Space(0 => 16, 1 => 12, -1 => 12)
@@ -753,8 +759,8 @@ end
 
     # 4. `findtruncated_svd` (all strategies incl. TruncationByValue), `scalar`, and
     #    `linalg` / `_reverse!` refcount hygiene with `allowscalar(false)`.
-    CUDA.allowscalar(false)
-    let V = U1Space(0 => 12, 1 => 10, -1 => 8)
+    _with_disallowscalar() do
+        V = U1Space(0 => 12, 1 => 10, -1 => 8)
         sv = TensorKit.SectorVector(CUDA.rand(Float64, reduceddim(V)), TensorKit.diagonalblockstructure(V ← V))
         # Sort each sector descending to match `findtruncated_svd`'s sorted singular-value contract
         for c in keys(sv)
@@ -858,5 +864,134 @@ end
 
         TO.tensorfree!(t1, cu_alloc)
         TO.tensorfree!(t2, cu_alloc)
+    end
+end
+
+struct _SylvesterProbeMat{T, M <: CuMatrix{T}} <: AbstractMatrix{T}
+    m::M
+    outs::Vector{M}
+end
+Base.size(a::_SylvesterProbeMat) = size(a.m)
+Base.getindex(a::_SylvesterProbeMat, i::Int, j::Int) = a.m[i, j]
+function LinearAlgebra.sylvester(a::_SylvesterProbeMat, b::_SylvesterProbeMat, c::_SylvesterProbeMat)
+    x_cpu = CUDA.@allowscalar LinearAlgebra.sylvester(Array(a.m), Array(b.m), Array(c.m))
+    x = CuMatrix(x_cpu)
+    push!(a.outs, x)
+    return x
+end
+
+struct _SylvesterProbeTensor{T, S <: IndexSpace, I <: Sector, M <: _SylvesterProbeMat{T}} <: AbstractTensorMap{T, S, 1, 1}
+    V::TensorMapSpace{S, 1, 1}
+    blks::TensorKit.SectorDict{I, M}
+end
+TensorKit.space(t::_SylvesterProbeTensor) = t.V
+TensorKit.block(t::_SylvesterProbeTensor, c::Sector) = t.blks[c]
+TensorKit.blocksectors(t::_SylvesterProbeTensor) = keys(t.blks)
+TensorKit.storagetype(::Type{<:_SylvesterProbeTensor{T, S, I, M}}) where {T, S, I, M} = CuVector{T, CUDA.DeviceMemory}
+
+@timedtestset "G6 GPU blockview release for ==, real/imag, findtruncated_svd(TruncationByValue), and sylvester" begin
+    cu_alloc = TO.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
+    _with_disallowscalar() do
+        V = U1Space(0 => 8, 1 => 6, -1 => 5)
+        W = V ⊗ V ← V ⊗ V
+
+        t1 = TensorMap(CUDA.randn(ComplexF64, dim(W)), W)
+        t2 = copy(t1)
+        t3 = TensorMap(CUDA.randn(ComplexF64, dim(W)), W)
+        Vother = U1Space(0 => 8, 1 => 6)
+        t_mismatch = TensorMap(CUDA.randn(ComplexF64, dim(Vother ⊗ Vother ← Vother ⊗ Vother)), Vother ⊗ Vother ← Vother ⊗ Vother)
+
+        @test t1 == t2
+        @test !(t1 == t3)
+        @test !(t1 == t_mismatch)
+        @test t1' == t2'
+        @test !(t1' == t3')
+        @test t1.data.data.rc.count[] == 1
+        @test t2.data.data.rc.count[] == 1
+        @test t3.data.data.rc.count[] == 1
+        @test t_mismatch.data.data.rc.count[] == 1
+
+        d1 = DiagonalTensorMap(CUDA.randn(ComplexF64, reduceddim(V)), V)
+        d2 = copy(d1)
+        @test d1 == d2
+        @test d1.data.data.rc.count[] == 1
+        @test d2.data.data.rc.count[] == 1
+
+        t1_cpu = TensorMap(Array(t1.data), space(t1))
+        for src in (t1, t1')
+            src_cpu = src isa AdjointTensorMap ? t1_cpu' : t1_cpu
+            tr = real(src)
+            ti = imag(src)
+            @test tr.data.data.rc.count[] == 1
+            @test ti.data.data.rc.count[] == 1
+            @test t1.data.data.rc.count[] == 1
+            @test Array(tr.data) == real(src_cpu).data
+            @test Array(ti.data) == imag(src_cpu).data
+            TO.tensorfree!(tr, cu_alloc)
+            TO.tensorfree!(ti, cu_alloc)
+        end
+
+        dr = real(d1)
+        di = imag(d1)
+        @test dr.data.data.rc.count[] == 1
+        @test di.data.data.rc.count[] == 1
+        @test d1.data.data.rc.count[] == 1
+        TO.tensorfree!(dr, cu_alloc)
+        TO.tensorfree!(di, cu_alloc)
+        TO.tensorfree!(d1, cu_alloc)
+        TO.tensorfree!(d2, cu_alloc)
+
+        TO.tensorfree!(t1, cu_alloc)
+        TO.tensorfree!(t2, cu_alloc)
+        TO.tensorfree!(t3, cu_alloc)
+        TO.tensorfree!(t_mismatch, cu_alloc)
+
+        # `findtruncated_svd(::GPUSectorVector, ::TruncationByValue)` non-empty (sorted keys) & empty
+        sv = TensorKit.SectorVector(CUDA.rand(Float64, reduceddim(V)) .* 0.02, TensorKit.diagonalblockstructure(V ← V))
+        for c in keys(sv)
+            b = TensorKit._blockview(sv, c)
+            try
+                sort!(b; rev = true)
+            finally
+                TensorKit._release_blockview!(b)
+            end
+        end
+        sv_cpu = TensorKit.SectorVector(Array(parent(sv)), sv.structure)
+        inds_gpu = MatrixAlgebraKit.findtruncated_svd(sv, trunctol(; atol = 1e-2))
+        inds_cpu = MatrixAlgebraKit.findtruncated_svd(sv_cpu, trunctol(; atol = 1e-2))
+        @test sv.data.data.rc.count[] == 1
+        @test collect(keys(inds_gpu)) == collect(keys(inds_cpu))
+        @test all(c -> inds_gpu[c] == inds_cpu[c], keys(inds_cpu))
+        CUDA.unsafe_free!(parent(sv))
+
+        Vempty = U1Space()
+        sv_empty = TensorKit.SectorVector(CuVector{Float64, CUDA.DeviceMemory}(undef, 0), TensorKit.diagonalblockstructure(Vempty ← Vempty))
+        inds_empty = MatrixAlgebraKit.findtruncated_svd(sv_empty, trunctol(; atol = 1e-2))
+        @test isempty(inds_empty)
+        CUDA.unsafe_free!(parent(sv_empty))
+
+        # `sylvester` releases returned owned storage `x` eagerly
+        Vs = U1Space(0 => 3, 1 => 2)
+        cu_outs = CuMatrix{ComplexF64, CUDA.DeviceMemory}[]
+        _mk_probe(tcpu) = _SylvesterProbeTensor(
+            space(tcpu),
+            TensorKit.SectorDict(
+                c => _SylvesterProbeMat(CuMatrix(b), cu_outs) for (c, b) in blocks(tcpu)
+            ),
+        )
+        A_cpu = randn(ComplexF64, Vs ← Vs) + 4 * id(ComplexF64, Vs)
+        B_cpu = randn(ComplexF64, Vs ← Vs) + 4 * id(ComplexF64, Vs)
+        C_cpu = randn(ComplexF64, Vs ← Vs)
+        Ap, Bp, Cp = _mk_probe(A_cpu), _mk_probe(B_cpu), _mk_probe(C_cpu)
+        tsyl = LinearAlgebra.sylvester(Ap, Bp, Cp)
+        CUDA.synchronize()
+        @test length(cu_outs) == length(blocksectors(Vs ← Vs))
+        @test all(x -> x.data.freed && x.data.rc.count[] == 0, cu_outs)
+        @test tsyl.data.data.rc.count[] == 1
+        @test Array(tsyl.data) ≈ LinearAlgebra.sylvester(A_cpu, B_cpu, C_cpu).data
+        TO.tensorfree!(tsyl, cu_alloc)
+        for p in (Ap, Bp, Cp), (_, bm) in p.blks
+            CUDA.unsafe_free!(bm.m)
+        end
     end
 end
