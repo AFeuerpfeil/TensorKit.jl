@@ -601,8 +601,8 @@ function LinearAlgebra.pinv(t::AbstractTensorMap; kwargs...)
     T = float(scalartype(t))
     tpinv = similar(t, T, domain(t) ← codomain(t))
     # TODO: fix so that `rtol` used total tensor norm instead of per block
-    for (c, b) in blocks(t)
-        copy!(block(tpinv, c), pinv(b; kwargs...))
+    _foreachblock(t, tpinv) do _, (b, bpinv)
+        copy!(bpinv, pinv(b; kwargs...))
     end
     return tpinv
 end
@@ -612,8 +612,8 @@ function Base.:(\)(t1::AbstractTensorMap, t2::AbstractTensorMap)
 
     T = float(promote_type(scalartype(t1), scalartype(t2)))
     t = similar(t1, T, domain(t1) ← domain(t2))
-    for (c, b) in blocks(t)
-        copy!(b, block(t1, c) \ block(t2, c))
+    _foreachblock(t, t1, t2) do _, (b, b1, b2)
+        copy!(b, b1 \ b2)
     end
     return t
 end
@@ -622,8 +622,8 @@ function Base.:(/)(t1::AbstractTensorMap, t2::AbstractTensorMap)
         throw(SpaceMismatch("non-matching domains in t1 / t2"))
     T = float(promote_type(scalartype(t1), scalartype(t2)))
     t = similar(t1, T, codomain(t1) ← codomain(t2))
-    for (c, b) in blocks(t)
-        copy!(b, block(t1, c) / block(t2, c))
+    _foreachblock(t, t1, t2) do _, (b, b1, b2)
+        copy!(b, b1 / b2)
     end
     return t
 end
@@ -638,8 +638,8 @@ function LinearAlgebra.sylvester(A::AbstractTensorMap, B::AbstractTensorMap, C::
     dom = codomain(B)
     T = float(promote_type(scalartype(A), scalartype(B), scalartype(C)))
     t = similar(C, T, cod ← dom)
-    for (c, b) in blocks(t)
-        copy!(b, sylvester(block(A, c), block(B, c), block(C, c)))
+    _foreachblock(t, A, B, C) do _, (b, bA, bB, bC)
+        copy!(b, sylvester(bA, bB, bC))
     end
     return t
 end
@@ -653,12 +653,12 @@ for f in (:cos, :sin, :tan, :cot, :cosh, :sinh, :tanh, :coth, :atan, :acot, :asi
         T = float(scalartype(t))
         tf = similar(t, T)
         if T <: Real
-            for (c, b) in blocks(t)
-                copy!(block(tf, c), real(MatrixAlgebraKit.$f(b)))
+            _foreachblock(t, tf) do _, (b, bf)
+                copy!(bf, real(MatrixAlgebraKit.$f(b)))
             end
         else
-            for (c, b) in blocks(t)
-                copy!(block(tf, c), MatrixAlgebraKit.$f(b))
+            _foreachblock(t, tf) do _, (b, bf)
+                copy!(bf, MatrixAlgebraKit.$f(b))
             end
         end
         return tf
@@ -672,8 +672,8 @@ for f in (:sqrt, :log, :asin, :acos, :acosh, :atanh, :acoth)
             throw(SpaceMismatch("`$($sf)` of a tensor only exist when domain == codomain"))
         T = complex(float(scalartype(t)))
         tf = similar(t, T)
-        for (c, b) in blocks(t)
-            copy!(block(tf, c), $f(b))
+        _foreachblock(t, tf) do _, (b, bf)
+            copy!(bf, $f(b))
         end
         return tf
     end
@@ -718,9 +718,9 @@ function catdomain(t1::AbstractTensorMap{<:Any, S, N₁, 1}, t2::AbstractTensorM
     V = V1 ⊕ V2
     T = promote_type(scalartype(t1), scalartype(t2))
     t = similar(t1, T, codomain(t1) ← V)
-    for (c, b) in blocks(t)
-        b[:, 1:dim(V1, c)] .= block(t1, c)
-        b[:, dim(V1, c) .+ (1:dim(V2, c))] .= block(t2, c)
+    _foreachblock(t, t1, t2) do c, (b, b1, b2)
+        b[:, 1:dim(V1, c)] .= b1
+        b[:, dim(V1, c) .+ (1:dim(V2, c))] .= b2
     end
     return t
 end
@@ -762,9 +762,9 @@ function catcodomain(t1::AbstractTensorMap{<:Any, S, 1, N₂}, t2::AbstractTenso
     V = V1 ⊕ V2
     T = promote_type(scalartype(t1), scalartype(t2))
     t = similar(t1, T, V ← domain(t1))
-    for (c, b) in blocks(t)
-        b[1:dim(V1, c), :] .= block(t1, c)
-        b[dim(V1, c) .+ (1:dim(V2, c)), :] .= block(t2, c)
+    _foreachblock(t, t1, t2) do c, (b, b1, b2)
+        b[1:dim(V1, c), :] .= b1
+        b[dim(V1, c) .+ (1:dim(V2, c)), :] .= b2
     end
     return t
 end
