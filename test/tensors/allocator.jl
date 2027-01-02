@@ -416,6 +416,48 @@ end
             end
         end
     end
+
+    # trace_permute_pullback_ΔA! routes workspace E through _with_pullback_temp / allocator
+    let V = U1Space(0 => 2, 1 => 2)
+        A = randn(ComplexF64, V ⊗ V ← V ⊗ V)
+        p, q = ((1,), (3,)), ((2,), (4,))
+        ΔC = randn(ComplexF64, V ← V)
+        ΔA_ref = zerovector(A)
+        TensorKit.trace_permute_pullback_ΔA!(ΔA_ref, ΔC, A, p, q, 1.5 - 0.5im, TO.DefaultBackend())
+        check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            ΔA = zerovector(A)
+            TensorKit.trace_permute_pullback_ΔA!(ΔA, ΔC, A, p, q, 1.5 - 0.5im, TO.DefaultBackend(), alloc)
+            @test ΔA ≈ ΔA_ref
+        end
+    end
+
+    # planartrace_pullback_ΔA! routes complex temp ΔAc through _with_pullback_temp / allocator
+    let V = FibonacciAnyon
+        V1 = Vect[V](:I => 2, :τ => 1)
+        A = randn(Float64, V1 ⊗ V1 ← V1 ⊗ V1)
+        p, q = ((1,), (3,)), ((2,), (4,))
+        ΔC = randn(ComplexF64, V1 ← V1)
+        ΔA_ref = zerovector(A)
+        TensorKit.planartrace_pullback_ΔA!(ΔA_ref, ΔC, A, p, q, 1.0 + 0.5im, TO.DefaultBackend(), TO.DefaultAllocator())
+        check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            ΔA = zerovector(A)
+            TensorKit.planartrace_pullback_ΔA!(ΔA, ΔC, A, p, q, 1.0 + 0.5im, TO.DefaultBackend(), alloc)
+            @test ΔA ≈ ΔA_ref
+        end
+    end
+
+    # twist_pb routes complex temp ΔAc through _with_pullback_temp / allocator
+    let V = U1Space(0 => 2, 1 => 2)
+        A = randn(Float64, V ⊗ V ← V ⊗ V)
+        ΔC = randn(ComplexF64, space(A))
+        ΔA_ref = zerovector(A)
+        TensorKit.twist_pb(ΔA_ref, A, ΔC, A, (1, 3), 1.0 + 0.5im, TO.DefaultBackend(), TO.DefaultAllocator())
+        check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            ΔA = zerovector(A)
+            TensorKit.twist_pb(ΔA, A, ΔC, A, (1, 3), 1.0 + 0.5im, TO.DefaultBackend(), alloc)
+            @test ΔA ≈ ΔA_ref
+        end
+    end
 end
 
 @timedtestset "TrackingAllocator: BraidingTensor fallback materialization" begin

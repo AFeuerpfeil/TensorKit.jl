@@ -750,4 +750,77 @@ end
     end
     TO.tensorfree!(thp, cu_alloc)
     TO.tensorfree!(th, cu_alloc)
+
+    # 4. `findtruncated_svd` (all strategies incl. TruncationByValue), `scalar`, and
+    #    `linalg` / `_reverse!` refcount hygiene with `allowscalar(false)`.
+    CUDA.allowscalar(false)
+    let V = U1Space(0 => 12, 1 => 10, -1 => 8)
+        sv = TensorKit.SectorVector(CUDA.rand(Float64, reduceddim(V)), TensorKit.diagonalblockstructure(V ← V))
+        sv_cpu = TensorKit.SectorVector(Array(parent(sv)), sv.structure)
+        cutoff = 0.2
+        for strat in (
+                truncrank(8),
+                truncerror(; atol = 1e-2),
+                trunctol(; atol = cutoff),
+                trunctol(; atol = cutoff, by = x -> x^2),
+            )
+            r_gpu = MatrixAlgebraKit.findtruncated_svd(sv, strat)
+            r_cpu = MatrixAlgebraKit.findtruncated_svd(sv_cpu, strat)
+            @test sv.data.data.rc.count[] == 1
+            for c in keys(r_cpu)
+                @test r_gpu[c] == r_cpu[c]
+            end
+        end
+        CUDA.unsafe_free!(parent(sv))
+
+        # `scalar` on zero-rank GPU TensorMap (nonzero and zero)
+        s0 = TensorMap(CUDA.zeros(Float64, 1), one(V) ← one(V))
+        @test scalar(s0) == 0.0
+        @test s0.data.data.rc.count[] == 1
+        s1 = TensorMap(CuArray([3.25]), one(V) ← one(V))
+        @test scalar(s1) == 3.25
+        @test s1.data.data.rc.count[] == 1
+        TO.tensorfree!(s0, cu_alloc)
+        TO.tensorfree!(s1, cu_alloc)
+
+        # `pinv`, `\`, `/`, `catdomain`, `catcodomain`, `_reverse!`
+        t1 = TensorMap(CUDA.randn(ComplexF64, dim(V ← V)), V ← V)
+        t2 = TensorMap(CUDA.randn(ComplexF64, dim(V ← V)), V ← V)
+        t1_cpu = TensorMap(Array(t1.data), space(t1))
+        t2_cpu = TensorMap(Array(t2.data), space(t2))
+
+        tp = LinearAlgebra.pinv(t1)
+        @test t1.data.data.rc.count[] == 1 && tp.data.data.rc.count[] == 1
+        @test Array(tp.data) ≈ LinearAlgebra.pinv(t1_cpu).data
+        TO.tensorfree!(tp, cu_alloc)
+
+        tl = t1 \ t2
+        @test t1.data.data.rc.count[] == 1 && t2.data.data.rc.count[] == 1 && tl.data.data.rc.count[] == 1
+        @test Array(tl.data) ≈ (t1_cpu \ t2_cpu).data
+        TO.tensorfree!(tl, cu_alloc)
+
+        tr = t1 / t2
+        @test t1.data.data.rc.count[] == 1 && t2.data.data.rc.count[] == 1 && tr.data.data.rc.count[] == 1
+        @test Array(tr.data) ≈ (t1_cpu / t2_cpu).data
+        TO.tensorfree!(tr, cu_alloc)
+
+        cd = TensorKit.catdomain(t1, t2)
+        @test t1.data.data.rc.count[] == 1 && t2.data.data.rc.count[] == 1 && cd.data.data.rc.count[] == 1
+        @test Array(cd.data) ≈ TensorKit.catdomain(t1_cpu, t2_cpu).data
+        TO.tensorfree!(cd, cu_alloc)
+
+        cc = TensorKit.catcodomain(t1, t2)
+        @test t1.data.data.rc.count[] == 1 && t2.data.data.rc.count[] == 1 && cc.data.data.rc.count[] == 1
+        @test Array(cc.data) ≈ TensorKit.catcodomain(t1_cpu, t2_cpu).data
+        TO.tensorfree!(cc, cu_alloc)
+
+        t_rev = copy(t1)
+        TensorKit.Factorizations._reverse!(t_rev; dims = 1)
+        @test t_rev.data.data.rc.count[] == 1
+        @test Array(t_rev.data) == TensorKit.Factorizations._reverse!(copy(t1_cpu); dims = 1).data
+        TO.tensorfree!(t_rev, cu_alloc)
+
+        TO.tensorfree!(t1, cu_alloc)
+        TO.tensorfree!(t2, cu_alloc)
+    end
 end
