@@ -656,8 +656,24 @@ end
 #----------------------------
 function Base.:(==)(t1::AbstractTensorMap, t2::AbstractTensorMap)
     (codomain(t1) == codomain(t2) && domain(t1) == domain(t2)) || return false
+    _same_sectors(blocksectors(t1), blocksectors(t2)) || return false
+    h1 = _blockview_handle(t1)
+    h2 = _blockview_handle(t2)
+    rel1 = _handle_releasable(h1)
+    rel2 = _handle_releasable(h2)
     for c in blocksectors(t1)
-        block(t1, c) == block(t2, c) || return false
+        b1 = _blockview_from_handle(h1, c)
+        ok = try
+            b2 = _blockview_from_handle(h2, c)
+            try
+                b1 == b2
+            finally
+                rel2 && _release_blockview!(b2)
+            end
+        finally
+            rel1 && _release_blockview!(b1)
+        end
+        ok || return false
     end
     return true
 end
@@ -700,8 +716,8 @@ function Base.real(t::AbstractTensorMap)
         return t
     else
         tr = similar(t, real(scalartype(t)))
-        for (c, b) in blocks(t)
-            block(tr, c) .= real(b)
+        _foreachblock(tr, t) do _, (br, b)
+            br .= real.(b)
         end
         return tr
     end
@@ -711,8 +727,8 @@ function Base.imag(t::AbstractTensorMap)
         return zerovector(t)
     else
         ti = similar(t, real(scalartype(t)))
-        for (c, b) in blocks(t)
-            block(ti, c) .= imag(b)
+        _foreachblock(ti, t) do _, (bi, b)
+            bi .= imag.(b)
         end
         return ti
     end
