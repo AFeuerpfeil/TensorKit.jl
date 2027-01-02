@@ -3,7 +3,7 @@ using Test, TestExtras
 using TensorKit
 using LinearAlgebra: LinearAlgebra
 using TensorKit: AdjointTensorMap, planartrace!
-using MatrixAlgebraKit: is_left_isometric
+using MatrixAlgebraKit: MatrixAlgebraKit, is_left_isometric
 using TensorOperations: TensorOperations as TO, @tensor
 
 struct _CUDANonReleasableTensorMap{T, S <: IndexSpace, I <: Sector, M <: AbstractMatrix{T}} <: AbstractTensorMap{T, S, 1, 1}
@@ -577,4 +577,119 @@ end
         TO.tensorfree!(p, cu_alloc_l)
         TO.tensorfree!(d, cu_alloc_l)
     end
+end
+
+@timedtestset "GPU one!/id/isometry, findtruncated/truncation_error!, and exp!/sqrt/log refcount hygiene" begin
+    cu_alloc = TO.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}()
+
+    # 1. `findtruncated` (TruncationByOrder / TruncationByError) & `truncation_error!`
+    #    must release per-sector derived views so parent `DataRef.rc` stays 1.
+    for V in (U1Space(0 => 16, 1 => 16, -1 => 16), Vect[SU2Irrep](0 => 16, 1 // 2 => 16, 1 => 16))
+        sv = TensorKit.SectorVector(CUDA.rand(Float64, reduceddim(V)), TensorKit.diagonalblockstructure(V ← V))
+        @test sv.data.data.rc.count[] == 1
+
+        r_ord = MatrixAlgebraKit.findtruncated(sv, truncrank(10))
+        @test sv.data.data.rc.count[] == 1
+        @test r_ord.data.data.rc.count[] == 1
+
+        r_err = MatrixAlgebraKit.findtruncated(sv, truncerror(; atol = 1e-2))
+        @test sv.data.data.rc.count[] == 1
+        @test r_err.data.data.rc.count[] == 1
+
+        sv2 = copy(sv)
+        err = MatrixAlgebraKit.truncation_error!(sv2, r_ord)
+        @test isfinite(err)
+        @test sv2.data.data.rc.count[] == 1
+        @test r_ord.data.data.rc.count[] == 1
+
+        # Verify numerical parity with CPU
+        sv_cpu = TensorKit.SectorVector(Array(parent(sv)), sv.structure)
+        r_ord_cpu = MatrixAlgebraKit.findtruncated(sv_cpu, truncrank(10))
+        r_err_cpu = MatrixAlgebraKit.findtruncated(sv_cpu, truncerror(; atol = 1e-2))
+        @test Array(parent(r_ord)) == parent(r_ord_cpu)
+        @test Array(parent(r_err)) == parent(r_err_cpu)
+        @test err ≈ MatrixAlgebraKit.truncation_error!(copy(sv_cpu), r_ord_cpu)
+
+        CUDA.unsafe_free!(parent(r_ord))
+        CUDA.unsafe_free!(parent(r_err))
+        CUDA.unsafe_free!(parent(sv2))
+        CUDA.unsafe_free!(parent(sv))
+    end
+
+    # 2. `TensorKit.one!(::AnyGPUMatrix)` / `id` / `id!` / `isomorphism!` / `unitary!` / `isometry!` / `inv`
+    #    must keep `rc == 1` and free eagerly without GC.
+    for T in (Float32, ComplexF32, Float64, ComplexF64)
+        V = U1Space(0 => 8, 1 => 6, -1 => 4)
+        t_id = TensorKit.id(CuVector{T, CUDA.DeviceMemory}, V)
+        CUDA.synchronize()
+        @test t_id.data.data.rc.count[] == 1
+        @test Array(t_id.data) == TensorKit.id(T, V).data
+        sz = sizeof(t_id.data)
+        u0 = CUDA.used_memory()
+        TO.tensorfree!(t_id, cu_alloc)
+        CUDA.synchronize()
+        u1 = CUDA.used_memory()
+        @test t_id.data.data.freed
+        @test t_id.data.data.rc.count[] == 0
+        @test Int64(u0) - Int64(u1) >= sz
+
+        # Non-square isometry
+        W_iso = V ⊗ (oneunit(V) ⊕ oneunit(V)) ← V
+        w = TensorKit.isometry(CuVector{T, CUDA.DeviceMemory}, W_iso)
+        @test w.data.data.rc.count[] == 1
+        @test Array(w.data) == TensorKit.isometry(T, W_iso).data
+        idV = TensorKit.id(CuVector{T, CUDA.DeviceMemory}, V)
+        @test w' * w ≈ idV
+        TO.tensorfree!(w, cu_alloc)
+        TO.tensorfree!(idV, cu_alloc)
+
+        # Isomorphism & unitary
+        iso = TensorKit.isomorphism(CuVector{T, CUDA.DeviceMemory}, V ⊗ V, V ⊗ V)
+        @test iso.data.data.rc.count[] == 1
+        TO.tensorfree!(iso, cu_alloc)
+        uni = TensorKit.unitary(CuVector{T, CUDA.DeviceMemory}, V ⊗ V, V ⊗ V)
+        @test uni.data.data.rc.count[] == 1
+        TO.tensorfree!(uni, cu_alloc)
+
+        # Empty-sector space & empty GPU matrix
+        Ve = U1Space(0 => 0, 1 => 4)
+        te = TensorKit.id(CuVector{T, CUDA.DeviceMemory}, Ve)
+        @test te.data.data.rc.count[] == 1
+        TO.tensorfree!(te, cu_alloc)
+        b_empty = CUDA.zeros(T, 0, 4)
+        TensorKit.one!(b_empty)
+        @test b_empty.data.rc.count[] == 1
+        CUDA.unsafe_free!(b_empty)
+    end
+
+    # 3. `exp!` / `sqrt` / `log` on Hermitian CuTensorMap: refcount hygiene + CPU parity
+    Vh = U1Space(0 => 16, 1 => 12, -1 => 12)
+    th = TensorMap(CUDA.randn(ComplexF64, dim(Vh ← Vh)), Vh ← Vh)
+    th = (th + th') / 2
+    th_cpu = TensorMap(Array(th.data), space(th))
+    th_exp = copy(th)
+    TensorKit.exp!(th_exp)
+    @test th_exp.data.data.rc.count[] == 1
+    @test Array(th_exp.data) ≈ TensorKit.exp!(copy(th_cpu)).data
+    sz_e = sizeof(th_exp.data)
+    CUDA.synchronize()
+    u0 = CUDA.used_memory()
+    TO.tensorfree!(th_exp, cu_alloc)
+    CUDA.synchronize()
+    u1 = CUDA.used_memory()
+    @test th_exp.data.data.freed && th_exp.data.data.rc.count[] == 0
+    @test Int64(u0) - Int64(u1) >= sz_e
+
+    thp = th * th' + one(th)
+    thp = (thp + thp') / 2
+    thp_cpu = TensorMap(Array(thp.data), space(thp))
+    for f in (sqrt, log)
+        r = f(thp)
+        @test r.data.data.rc.count[] == 1
+        @test thp.data.data.rc.count[] == 1
+        @test Array(r.data) ≈ f(thp_cpu).data
+        TO.tensorfree!(r, cu_alloc)
+    end
+    TO.tensorfree!(thp, cu_alloc)
+    TO.tensorfree!(th, cu_alloc)
 end
