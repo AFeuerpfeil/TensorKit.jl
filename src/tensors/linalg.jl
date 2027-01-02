@@ -603,6 +603,8 @@ function LinearAlgebra.pinv(t::AbstractTensorMap; kwargs...)
     # TODO: fix so that `rtol` used total tensor norm instead of per block
     rel = blockview_releasable(t)
     _foreachblock(t, tpinv) do _, (b, bpinv)
+        # Copy releasable GPU blockviews so `isdiag(b)` inside `pinv` cannot retain extra
+        # derived `DataRef` counts on `t`'s backing buffer until GC.
         b_in = rel ? copy(b) : b
         try
             p = pinv(b_in; kwargs...)

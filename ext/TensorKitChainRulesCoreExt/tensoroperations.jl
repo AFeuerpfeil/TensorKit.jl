@@ -186,14 +186,19 @@ function ChainRulesCore.rrule(
             VE = TensorKit._select_conj(TO.tensoradd_structure(A, q, conjA), pE, conjA)
             VdA = permute(TensorKit.compose(VΔC, VE), pdA)
             dA′ = TO.tensoralloc(TT, VdA, Val(false), alloc)
-            _dA = TensorKit._with_pullback_temp(
-                scalartype(A), A, q, conjA, alloc
-            ) do E
-                one!(E)
-                twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
-                return tensorproduct!(
-                    dA′, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
-                )
+            _dA = try
+                TensorKit._with_pullback_temp(
+                    scalartype(A), A, q, conjA, alloc
+                ) do E
+                    one!(E)
+                    twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
+                    return tensorproduct!(
+                        dA′, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
+                    )
+                end
+            catch
+                TO.tensorfree!(dA′, alloc)
+                rethrow()
             end
             projectA(_dA)
         end
