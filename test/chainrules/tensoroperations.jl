@@ -151,13 +151,13 @@ mutable struct PullbackTrackingAllocator
     allocs_tmp::Int
     frees_out::Int
     frees_tmp::Int
-    live_out::IdSet{Any}
-    live_tmp::IdSet{Any}
+    live_out::Base.IdSet{Any}
+    live_tmp::Base.IdSet{Any}
     double_frees::Int
     fail_next_tmp::Bool
 end
 PullbackTrackingAllocator() = PullbackTrackingAllocator(
-    TensorOperations.DefaultAllocator(), 0, 0, 0, 0, IdSet{Any}(), IdSet{Any}(), 0, false
+    TensorOperations.DefaultAllocator(), 0, 0, 0, 0, Base.IdSet{Any}(), Base.IdSet{Any}(), 0, false
 )
 function TensorOperations.tensoralloc(
         ::Type{A}, structure, istemp::Val{false}, a::PullbackTrackingAllocator
