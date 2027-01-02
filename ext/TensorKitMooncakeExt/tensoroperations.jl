@@ -165,7 +165,7 @@ function Mooncake.rrule!!(
     # primal call
     C_cache = copy(C)
     At = if _needs_tangent(α)
-        tmp = TO.tensoralloc_add(scalartype(A), A, p, false, Val(false))
+        tmp = TO.tensoralloc_add(scalartype(A), A, p, false, Val(false), allocator)
         TensorKit.trace_permute!(tmp, A, p, q, One(), Zero(), backend, allocator)
         add!(C, tmp, α, β)
         tmp

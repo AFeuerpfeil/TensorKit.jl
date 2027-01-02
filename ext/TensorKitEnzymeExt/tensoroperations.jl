@@ -133,7 +133,7 @@ end
     ) where {RT}
     Ccache = isa(β, Const) || is_inactive(config, C) ? nothing : copy(C.val)
     Ap = if !isa(α, Const)
-        Ap = TO.tensoralloc_add(scalartype(A.val), A.val, pA.val, conjA.val, Val(false))
+        Ap = TO.tensoralloc_add(scalartype(A.val), A.val, pA.val, conjA.val, Val(false), allocator.val)
         TO.tensoradd!(Ap, A.val, pA.val, conjA.val, One(), Zero(), backend.val, allocator.val)
         add!(C.val, Ap, α.val, β.val)
         Ap
@@ -227,7 +227,7 @@ end
     ) where {RT}
     Ccache = isa(β, Const) || is_inactive(config, C) ? nothing : copy(C.val)
     At = if !isa(α, Const)
-        At = TO.tensoralloc_add(scalartype(A.val), A.val, p.val, false, Val(false))
+        At = TO.tensoralloc_add(scalartype(A.val), A.val, p.val, false, Val(false), allocator.val)
         TensorKit.trace_permute!(At, A.val, p.val, q.val, One(), Zero(), backend.val, allocator.val)
         add!(C.val, At, α.val, β.val)
         At
