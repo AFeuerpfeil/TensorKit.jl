@@ -72,12 +72,14 @@ function _blockmap(f; kwargs...)
 end
 
 function _all_blocks(f, t::AbstractTensorMap; kwargs...)
+    h = _blockview_handle(t)
+    rel = _handle_releasable(h)
     for c in blocksectors(t)
-        b = _blockview(t, c)
+        b = _blockview_from_handle(h, c)
         ok = try
             f(b; kwargs...)
         finally
-            _blockview_releasable(t) && _release_blockview!(b)
+            rel && _release_blockview!(b)
         end
         ok || return false
     end
