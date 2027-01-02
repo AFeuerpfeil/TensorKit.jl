@@ -177,7 +177,7 @@ function Mooncake.rrule!!(
     function trace_permute_pullback(::NoRData)
         copy!(C, C_cache)
 
-        ΔAr = TensorKit.trace_permute_pullback_ΔA!(ΔA, ΔC, A, p, q, α, backend) # this typically returns NoRData()
+        ΔAr = TensorKit.trace_permute_pullback_ΔA!(ΔA, ΔC, A, p, q, α, backend, allocator) # this typically returns NoRData()
 
         Δαr = pullback_dα(α, ΔC, At)
         Δβr = pullback_dβ(β, ΔC, C)

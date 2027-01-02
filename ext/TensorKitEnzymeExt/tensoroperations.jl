@@ -256,7 +256,7 @@ end
     ) where {RT}
     Cval, At = cache
     if !is_inactive(config, A) && !is_inactive(config, C)
-        TensorKit.trace_permute_pullback_ΔA!(A.dval, C.dval, A.val, p.val, q.val, α.val, backend.val)
+        TensorKit.trace_permute_pullback_ΔA!(A.dval, C.dval, A.val, p.val, q.val, α.val, backend.val, allocator.val)
     end
     Δα = pullback_dα(α, C, At)
     Δβ = pullback_dβ(β, C, Cval)

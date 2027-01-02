@@ -51,17 +51,19 @@ end
 # below, which `twist!` needs. The tangents stay untyped because their representation differs
 # per AD backend (Mooncake passes a tangent object, Enzyme the `.dval` shadow).
 function trace_permute_pullback_ΔA!(
-        ΔA, ΔC, A::AbstractTensorMap, p, q, α, backend
+        ΔA, ΔC, A::AbstractTensorMap, p, q, α, backend, allocator = TO.DefaultAllocator()
     )
     ip = invperm((linearize(p)..., q[1]..., q[2]...))
     pdA = TO.repartition(ip, numout(A))
-    E = one!(TO.tensoralloc_add(scalartype(A), A, q, false))
-    twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
-    pE = ((), TO.trivialpermutation(TO.numind(q)))
-    pΔC = (TO.trivialpermutation(TO.numind(p)), ())
-    TO.tensorproduct!(
-        ΔA, ΔC, pΔC, false, E, pE, false, pdA, conj(α), One(), backend
-    )
+    _with_pullback_temp(scalartype(A), A, q, false, allocator) do E
+        one!(E)
+        twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
+        pE = ((), TO.trivialpermutation(TO.numind(q)))
+        pΔC = (TO.trivialpermutation(TO.numind(p)), ())
+        TO.tensorproduct!(
+            ΔA, ΔC, pΔC, false, E, pE, false, pdA, conj(α), One(), backend, allocator
+        )
+    end
     return nothing
 end
 
@@ -73,15 +75,17 @@ function planartrace_pullback_ΔA!(
         ΔA, ΔC, A::AbstractTensorMap, p, q, α, backend, allocator
     )
     BraidingStyle(sectortype(A)) == Bosonic() &&
-        return trace_permute_pullback_ΔA!(ΔA, ΔC, A, p, q, α, backend)
+        return trace_permute_pullback_ΔA!(ΔA, ΔC, A, p, q, α, backend, allocator)
     transformer = treetracer(storagetype(ΔC), space(ΔC), space(A), p, q)
     T = promote_type(scalartype(ΔC), scalartype(α), scalartype(transformer))
     if T <: Real || !(scalartype(ΔA) <: Real)
         _planartrace_pullback_ΔA!(ΔA, ΔC, transformer, p, q, α, backend, allocator)
     else
-        ΔAc = zerovector(ΔA, T)
-        _planartrace_pullback_ΔA!(ΔAc, ΔC, transformer, p, q, α, backend, allocator)
-        add!(ΔA, real(ΔAc))
+        _with_pullback_temp(T, ΔA, (codomainind(ΔA), domainind(ΔA)), false, allocator) do ΔAc
+            zerovector!(ΔAc)
+            _planartrace_pullback_ΔA!(ΔAc, ΔC, transformer, p, q, α, backend, allocator)
+            add!(ΔA, real(ΔAc))
+        end
     end
     return nothing
 end
