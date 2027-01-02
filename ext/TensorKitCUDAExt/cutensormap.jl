@@ -155,7 +155,12 @@ function TensorKit.exp!(t::CuTensorMap)
         error("Exponential of a tensor only exist when domain == codomain.")
     !MatrixAlgebraKit.ishermitian(t) && throw(ArgumentError("`exp!` is currently only supported on hermitian CUDA tensors"))
     TensorKit._foreachblock(t) do _, (b,)
-        copy!(b, parent(Base.exp(Hermitian(b))))
+        eb = parent(Base.exp(Hermitian(b)))
+        try
+            copy!(b, eb)
+        finally
+            eb !== b && CUDA.unsafe_free!(eb)
+        end
     end
     return t
 end
@@ -171,8 +176,11 @@ for f in (:sqrt, :log, :asin, :acos, :acosh, :atanh, :acoth)
         tf = similar(t, T)
         TensorKit._foreachblock(tf, t) do _, (bf, b)
             fb = parent($f(Hermitian(b)))
-            copy!(bf, fb)
-            CUDA.unsafe_free!(fb)
+            try
+                copy!(bf, fb)
+            finally
+                fb !== bf && CUDA.unsafe_free!(fb)
+            end
         end
         return tf
     end
