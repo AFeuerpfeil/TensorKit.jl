@@ -625,8 +625,9 @@ function Base.:(\)(t1::AbstractTensorMap, t2::AbstractTensorMap)
 
     T = float(promote_type(scalartype(t1), scalartype(t2)))
     t = similar(t1, T, domain(t1) ← domain(t2))
+    ht, h1, h2 = _blockview_handle(t), _blockview_handle(t1), _blockview_handle(t2)
     for c in blocksectors(t)
-        with_blockviews(c, t, t1, t2) do _, (b, b1, b2)
+        _with_blockviews_h(c, (), ht, h1, h2) do _, (b, b1, b2)
             x = b1 \ b2
             try
                 copy!(b, x)
@@ -642,8 +643,9 @@ function Base.:(/)(t1::AbstractTensorMap, t2::AbstractTensorMap)
         throw(SpaceMismatch("non-matching domains in t1 / t2"))
     T = float(promote_type(scalartype(t1), scalartype(t2)))
     t = similar(t1, T, codomain(t1) ← codomain(t2))
+    ht, h1, h2 = _blockview_handle(t), _blockview_handle(t1), _blockview_handle(t2)
     for c in blocksectors(t)
-        with_blockviews(c, t, t1, t2) do _, (b, b1, b2)
+        _with_blockviews_h(c, (), ht, h1, h2) do _, (b, b1, b2)
             x = b1 / b2
             try
                 copy!(b, x)
@@ -665,9 +667,15 @@ function LinearAlgebra.sylvester(A::AbstractTensorMap, B::AbstractTensorMap, C::
     dom = codomain(B)
     T = float(promote_type(scalartype(A), scalartype(B), scalartype(C)))
     t = similar(C, T, cod ← dom)
+    ht, hA, hB, hC = _blockview_handle(t), _blockview_handle(A), _blockview_handle(B), _blockview_handle(C)
     for c in blocksectors(t)
-        with_blockviews(c, t, A, B, C) do _, (b, bA, bB, bC)
-            copy!(b, sylvester(bA, bB, bC))
+        _with_blockviews_h(c, (), ht, hA, hB, hC) do _, (b, bA, bB, bC)
+            x = sylvester(bA, bB, bC)
+            try
+                copy!(b, x)
+            finally
+                _release_owned_storage!(x)
+            end
         end
     end
     return t
