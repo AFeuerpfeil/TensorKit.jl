@@ -56,7 +56,11 @@ function MatrixAlgebraKit.findtruncated(
     perm = cumulative_dim = nothing
     try
         for (c, v) in pairs(dims)
-            fill!(v, dim(c))
+            try
+                fill!(v, dim(c))
+            finally
+                TensorKit._release_blockview!(v)
+            end
         end
         perm = sortperm(parent(values); strategy.by, strategy.rev)
         cumulative_dim = cumsum(Base.permute!(parent(dims), perm))
@@ -86,8 +90,16 @@ function MatrixAlgebraKit.findtruncated(
             parent(ϵᵖ) .= abs.(parent(values)) .^ strategy.p
         else
             for (c, v) in pairs(values)
-                v′ = ϵᵖ[c]
-                v′ .= abs.(v) .^ strategy.p .* dim(c)
+                try
+                    v′ = ϵᵖ[c]
+                    try
+                        v′ .= abs.(v) .^ strategy.p .* dim(c)
+                    finally
+                        TensorKit._release_blockview!(v′)
+                    end
+                finally
+                    TensorKit._release_blockview!(v)
+                end
             end
         end
 
@@ -124,8 +136,16 @@ end
 
 function MatrixAlgebraKit.truncation_error!(values::GPUSectorVector, ind::AbstractVector{Bool})
     for (c, ind_c) in pairs(ind)
-        sector_vals = values[c]
-        @. sector_vals *= !ind_c
+        try
+            sector_vals = values[c]
+            try
+                @. sector_vals *= !ind_c
+            finally
+                TensorKit._release_blockview!(sector_vals)
+            end
+        finally
+            TensorKit._release_blockview!(ind_c)
+        end
     end
     return norm(values)
 end
