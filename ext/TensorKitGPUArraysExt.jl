@@ -33,6 +33,23 @@ end
     return nothing
 end
 
+function TensorKit.one!(A::AnyGPUMatrix{T}) where {T}
+    fill!(A, zero(T))
+    m, n = size(A)
+    k = min(m, n)
+    if k > 0
+        # Use a 1D `SubArray` over a flat `derive` view rather than `diagview(A)` so the
+        # temporary derived vector is released immediately and `A`'s `DataRef` refcount stays 1.
+        flat = GPUArrays.derive(T, A, (length(A),), 0)
+        try
+            fill!(view(flat, 1:(m + 1):(1 + (k - 1) * (m + 1))), one(T))
+        finally
+            GPUArrays.unsafe_free!(flat)
+        end
+    end
+    return A
+end
+
 function TensorKit.fill_braidingsubblock!(data::TD, val) where {T, TD <: Union{<:AnyGPUMatrix{T}, <:StridedViews.StridedView{T, 4, <:AnyGPUArray{T}}}}
     @kernel function fill_subblock_kernel!(subblock, val)
         idx = @index(Global, Cartesian)
