@@ -19,9 +19,11 @@ end
 function twist_pb(ΔA, A, ΔC, C, inds, α, ba...; inv::Bool = false)
     TC = promote_twist(VectorInterface.promote_scale(ΔC, α), sectortype(ΔC))
     if scalartype(ΔA) <: Real && !(TC <: Real)
-        ΔAc = similar(ΔC, TC)
-        twist!(ΔAc, ΔC, inds, conj(α), Zero(), ba...; inv = !inv)
-        add!(ΔA, real(ΔAc))
+        pΔA = (codomainind(ΔC), domainind(ΔC))
+        _with_pullback_temp(TC, ΔC, pΔA, false, _pullback_allocator(ba)) do ΔAc
+            twist!(ΔAc, ΔC, inds, conj(α), Zero(), ba...; inv = !inv)
+            add!(ΔA, real(ΔAc))
+        end
     else
         twist!(ΔA, ΔC, inds, conj(α), One(), ba...; inv = !inv)
     end
