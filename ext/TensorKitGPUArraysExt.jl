@@ -190,9 +190,9 @@ end
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::MatrixAlgebraKit.TruncationByValue)
     atol = TensorKit.Factorizations.rtol_to_atol(values, strategy.p, strategy.atol, strategy.rtol)
     strategy′ = trunctol(; atol, strategy.by, strategy.keep_below)
-    cs = collect(keys(values))
-    vals = map(cs) do c
-        d = TensorKit._blockview(values, c)
+    ks = copy(values.structure.keys)
+    vals = map(values.structure.values) do r
+        d = TensorKit._make_block_vec(values.data, r)
         try
             ind = MatrixAlgebraKit.findtruncated_svd(d, strategy′)
             try
@@ -204,7 +204,7 @@ function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::M
             TensorKit._release_blockview!(d)
         end
     end
-    return SectorDict(c => v for (c, v) in zip(cs, vals))
+    return SectorDict{eltype(ks), eltype(vals)}(ks, vals)
 end
 
 function MatrixAlgebraKit.truncation_error!(values::GPUSectorVector, ind::AbstractVector{Bool})
