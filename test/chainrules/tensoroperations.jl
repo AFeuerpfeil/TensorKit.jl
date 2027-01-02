@@ -145,6 +145,170 @@ end
     end
 end
 
+mutable struct PullbackTrackingAllocator
+    inner::TensorOperations.DefaultAllocator
+    allocs_out::Int
+    allocs_tmp::Int
+    frees_out::Int
+    frees_tmp::Int
+    live_out::IdSet{Any}
+    live_tmp::IdSet{Any}
+    double_frees::Int
+    fail_next_tmp::Bool
+end
+PullbackTrackingAllocator() = PullbackTrackingAllocator(
+    TensorOperations.DefaultAllocator(), 0, 0, 0, 0, IdSet{Any}(), IdSet{Any}(), 0, false
+)
+function TensorOperations.tensoralloc(
+        ::Type{A}, structure, istemp::Val{false}, a::PullbackTrackingAllocator
+    ) where {A <: AbstractArray}
+    buf = TensorOperations.tensoralloc(A, structure, istemp, a.inner)
+    a.allocs_out += 1
+    push!(a.live_out, buf)
+    return buf
+end
+function TensorOperations.tensoralloc(
+        ::Type{A}, structure, istemp::Val{true}, a::PullbackTrackingAllocator
+    ) where {A <: AbstractArray}
+    if a.fail_next_tmp
+        a.fail_next_tmp = false
+        throw(ErrorException("injected tmp alloc failure"))
+    end
+    buf = TensorOperations.tensoralloc(A, structure, istemp, a.inner)
+    a.allocs_tmp += 1
+    push!(a.live_tmp, buf)
+    return buf
+end
+function TensorOperations.tensorfree!(buf::AbstractArray, a::PullbackTrackingAllocator)
+    if buf in a.live_out
+        delete!(a.live_out, buf)
+        a.frees_out += 1
+    elseif buf in a.live_tmp
+        delete!(a.live_tmp, buf)
+        a.frees_tmp += 1
+    else
+        a.double_frees += 1
+    end
+    return TensorOperations.tensorfree!(buf, a.inner)
+end
+TensorOperations.allocator_checkpoint!(::PullbackTrackingAllocator) = nothing
+TensorOperations.allocator_reset!(::PullbackTrackingAllocator, _) = nothing
+
+@testset "pullback Val(false) buffer lifecycle across projection and errors" begin
+
+    V = U1Space(0 => 2, 1 => 2)
+    be = TensorOperations.DefaultBackend()
+
+    # tensoradd!: Float64 A with ComplexF64 ΔC forces projectA to copy -> frees Val(false) _dA
+    let A = randn(Float64, V ⊗ V ← V),
+        pA = ((1, 3), (2,)),
+        C = randn(Float64, permute(space(A), pA)),
+        ΔC = randn(ComplexF64, space(C))
+        a = PullbackTrackingAllocator()
+        _, pb = rrule(tensoradd!, C, A, pA, false, 1.5, 0.5, be, a)
+        _, _, dA, _, _, _, _, _ = pb(ΔC)
+        res = unthunk(dA)
+        @test scalartype(res) === Float64
+        @test a.allocs_out == 1 && a.frees_out == 1 && isempty(a.live_out)
+        @test a.allocs_tmp == a.frees_tmp && isempty(a.live_tmp) && a.double_frees == 0
+    end
+    # tensoradd!: matching ComplexF64 A & ΔC returns _dA directly -> stays live (1 live out)
+    let A = randn(ComplexF64, V ⊗ V ← V),
+        pA = ((1, 3), (2,)),
+        C = randn(ComplexF64, permute(space(A), pA)),
+        ΔC = randn(ComplexF64, space(C))
+        a = PullbackTrackingAllocator()
+        _, pb = rrule(tensoradd!, C, A, pA, false, 1.5, 0.5, be, a)
+        _, _, dA, _, _, _, _, _ = pb(ΔC)
+        _ = unthunk(dA)
+        @test a.allocs_out == 1 && a.frees_out == 0 && length(a.live_out) == 1
+        @test a.allocs_tmp == a.frees_tmp && isempty(a.live_tmp) && a.double_frees == 0
+    end
+
+    # tensorcontract!: Float64 A, B with ComplexF64 ΔC -> frees both Val(false) _dA and _dB
+    let A = randn(Float64, V ⊗ V ⊗ V),
+        B = randn(Float64, V' ⊗ V' ⊗ V),
+        pA = ((1,), (2, 3)),
+        pB = ((2, 1), (3,)),
+        pAB = ((2,), (1,)),
+        C = randn(Float64, V ← V'),
+        ΔC = randn(ComplexF64, space(C))
+        a = PullbackTrackingAllocator()
+        _, pb = rrule(tensorcontract!, C, A, pA, false, B, pB, false, pAB, 1.5, 0.5, be, a)
+        _, _, dA, _, _, dB, _, _, _, _, _, _ = pb(ΔC)
+        resA, resB = unthunk(dA), unthunk(dB)
+        @test scalartype(resA) === Float64 && scalartype(resB) === Float64
+        @test a.allocs_out == 2 && a.frees_out == 2 && isempty(a.live_out)
+        @test a.allocs_tmp == a.frees_tmp && isempty(a.live_tmp) && a.double_frees == 0
+
+        # Exception during pullback temp alloc still frees Val(false) _dA / _dB
+        a2 = PullbackTrackingAllocator()
+        _, pb2 = rrule(tensorcontract!, C, A, pA, false, B, pB, false, pAB, 1.5, 0.5, be, a2)
+        _, _, dA2, _, _, dB2, _, _, _, _, _, _ = pb2(ΔC)
+        a2.fail_next_tmp = true
+        @test_throws ErrorException unthunk(dA2)
+        @test a2.allocs_out == 1 && a2.frees_out == 1 && isempty(a2.live_out)
+        @test a2.allocs_tmp == a2.frees_tmp && isempty(a2.live_tmp) && a2.double_frees == 0
+        a2.fail_next_tmp = true
+        @test_throws ErrorException unthunk(dB2)
+        @test a2.allocs_out == 2 && a2.frees_out == 2 && isempty(a2.live_out)
+        @test a2.allocs_tmp == a2.frees_tmp && isempty(a2.live_tmp) && a2.double_frees == 0
+    end
+    # tensorcontract!: matching ComplexF64 A, B & ΔC returns _dA, _dB directly -> stay live
+    let A = randn(ComplexF64, V ⊗ V ⊗ V),
+        B = randn(ComplexF64, V' ⊗ V' ⊗ V),
+        pA = ((1,), (2, 3)),
+        pB = ((2, 1), (3,)),
+        pAB = ((2,), (1,)),
+        C = randn(ComplexF64, V ← V'),
+        ΔC = randn(ComplexF64, space(C))
+        a = PullbackTrackingAllocator()
+        _, pb = rrule(tensorcontract!, C, A, pA, false, B, pB, false, pAB, 1.5, 0.5, be, a)
+        _, _, dA, _, _, dB, _, _, _, _, _, _ = pb(ΔC)
+        _, _ = unthunk(dA), unthunk(dB)
+        @test a.allocs_out == 2 && a.frees_out == 0 && length(a.live_out) == 2
+        @test a.allocs_tmp == a.frees_tmp && isempty(a.live_tmp) && a.double_frees == 0
+    end
+
+    # tensortrace!: Float64 A with ComplexF64 ΔC -> frees Val(false) dA′; also exception path
+    let A = randn(Float64, V ⊗ V ← V ⊗ V),
+        p = ((1,), (3,)),
+        q = ((2,), (4,)),
+        C = randn(Float64, V ← V),
+        ΔC = randn(ComplexF64, space(C))
+        a = PullbackTrackingAllocator()
+        _, pb = rrule(tensortrace!, C, A, p, q, false, 1.5, 0.5, be, a)
+        _, _, dA, _, _, _, _, _, _ = pb(ΔC)
+        res = unthunk(dA)
+        @test scalartype(res) === Float64
+        @test a.allocs_out == 1 && a.frees_out == 1 && isempty(a.live_out)
+        @test a.allocs_tmp >= 1 && a.allocs_tmp == a.frees_tmp && isempty(a.live_tmp)
+        @test a.double_frees == 0
+
+        a2 = PullbackTrackingAllocator()
+        _, pb2 = rrule(tensortrace!, C, A, p, q, false, 1.5, 0.5, be, a2)
+        _, _, dA2, _, _, _, _, _, _ = pb2(ΔC)
+        a2.fail_next_tmp = true
+        @test_throws ErrorException unthunk(dA2)
+        @test a2.allocs_out == 1 && a2.frees_out == 1 && isempty(a2.live_out)
+        @test a2.allocs_tmp == a2.frees_tmp && isempty(a2.live_tmp) && a2.double_frees == 0
+    end
+    # tensortrace!: matching ComplexF64 A & ΔC returns dA′ directly -> stays live
+    let A = randn(ComplexF64, V ⊗ V ← V ⊗ V),
+        p = ((1,), (3,)),
+        q = ((2,), (4,)),
+        C = randn(ComplexF64, V ← V),
+        ΔC = randn(ComplexF64, space(C))
+        a = PullbackTrackingAllocator()
+        _, pb = rrule(tensortrace!, C, A, p, q, false, 1.5, 0.5, be, a)
+        _, _, dA, _, _, _, _, _, _ = pb(ΔC)
+        _ = unthunk(dA)
+        @test a.allocs_out == 1 && a.frees_out == 0 && length(a.live_out) == 1
+        @test a.allocs_tmp >= 1 && a.allocs_tmp == a.frees_tmp && isempty(a.live_tmp)
+        @test a.double_frees == 0
+    end
+end
+
 # https://github.com/quantumkithub/TensorKit.jl/issues/209
 @testset "Issue #209" begin
     function f(T, D)

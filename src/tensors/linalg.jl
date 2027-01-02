@@ -751,13 +751,14 @@ function catdomain(t1::AbstractTensorMap{<:Any, S, N₁, 1}, t2::AbstractTensorM
         d1 = dim(V1, c)
         d2 = dim(V2, c)
         v_left = @view b[:, 1:d1]
-        v_right = @view b[:, d1 .+ (1:d2)]
+        v_right = nothing
         try
+            v_right = @view b[:, d1 .+ (1:d2)]
             copy!(v_left, b1)
             copy!(v_right, b2)
         finally
             _release_blockview!(v_left)
-            _release_blockview!(v_right)
+            v_right === nothing || _release_blockview!(v_right)
         end
     end
     return t

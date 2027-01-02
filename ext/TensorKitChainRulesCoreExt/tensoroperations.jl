@@ -29,13 +29,15 @@ function ChainRulesCore.rrule(
             TA = promote_add(ΔC, α)
             alloc = TensorKit._pullback_allocator(ba)
             _dA = tensoralloc_add(TA, ΔC, pdA, conjA, Val(false), alloc)
-            _dA = try
-                tensoradd!(_dA, ΔC, pdA, conjA, conjA ? α : conj(α), Zero(), ba...)
+            res = try
+                _dA = tensoradd!(_dA, ΔC, pdA, conjA, conjA ? α : conj(α), Zero(), ba...)
+                projectA(_dA)
             catch
                 TO.tensorfree!(_dA, alloc)
                 rethrow()
             end
-            projectA(_dA)
+            res === _dA || TO.tensorfree!(_dA, alloc)
+            res
         end
         dα = if _needs_tangent(α)
             @thunk let
@@ -104,19 +106,21 @@ function ChainRulesCore.rrule(
             _dA = tensoralloc_contract(
                 TA, ΔC, pΔC, conjΔC, tB, reverse(pB), conjB′, ipA, Val(false), alloc
             )
-            _dA = try
-                tensorcontract!(
+            res = try
+                _dA = tensorcontract!(
                     _dA,
                     ΔC, pΔC, conjΔC,
                     tB, reverse(pB), conjB′,
                     ipA,
                     conjA ? α : conj(α), Zero(), ba...
                 )
+                projectA(_dA)
             catch
                 TO.tensorfree!(_dA, alloc)
                 rethrow()
             end
-            projectA(_dA)
+            res === _dA || TO.tensorfree!(_dA, alloc)
+            res
         end
         dB = @thunk let
             ipB = TO.repartition(invperm(linearize(pB)), numout(B))
@@ -135,19 +139,21 @@ function ChainRulesCore.rrule(
             _dB = tensoralloc_contract(
                 TB, tA, reverse(pA), conjA′, ΔC, pΔC, conjΔC, ipB, Val(false), alloc
             )
-            _dB = try
-                tensorcontract!(
+            res = try
+                _dB = tensorcontract!(
                     _dB,
                     tA, reverse(pA), conjA′,
                     ΔC, pΔC, conjΔC,
                     ipB,
                     conjB ? α : conj(α), Zero(), ba...
                 )
+                projectB(_dB)
             catch
                 TO.tensorfree!(_dB, alloc)
                 rethrow()
             end
-            projectB(_dB)
+            res === _dB || TO.tensorfree!(_dB, alloc)
+            res
         end
         dα = if _needs_tangent(α)
             @thunk let
@@ -202,8 +208,8 @@ function ChainRulesCore.rrule(
             VE = TensorKit._select_conj(TO.tensoradd_structure(A, q, conjA), pE, conjA)
             VdA = permute(TensorKit.compose(VΔC, VE), pdA)
             dA′ = TO.tensoralloc(TT, VdA, Val(false), alloc)
-            _dA = try
-                TensorKit._with_pullback_temp(
+            res = try
+                _dA = TensorKit._with_pullback_temp(
                     scalartype(A), A, q, conjA, alloc
                 ) do E
                     one!(E)
@@ -212,11 +218,13 @@ function ChainRulesCore.rrule(
                         dA′, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
                     )
                 end
+                projectA(_dA)
             catch
                 TO.tensorfree!(dA′, alloc)
                 rethrow()
             end
-            projectA(_dA)
+            res === dA′ || TO.tensorfree!(dA′, alloc)
+            res
         end
         dα = if _needs_tangent(α)
             @thunk let
