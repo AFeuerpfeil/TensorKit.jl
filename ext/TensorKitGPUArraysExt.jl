@@ -154,21 +154,45 @@ end
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::S) where {S <: MatrixAlgebraKit.TruncationStrategy}
     # returning a GPUSectorVector wrecks things in truncate_{co}domain
     # because of scalar indexing
-    return Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated(values, strategy))
+    mask = MatrixAlgebraKit.findtruncated(values, strategy)
+    try
+        return Adapt.adapt(Vector, mask)
+    finally
+        mask isa GPUSectorVector && _free_scratch!(parent(mask))
+    end
 end
 
 for strat in (:(MatrixAlgebraKit.TruncationByOrder), :(MatrixAlgebraKit.TruncationByError), :(MatrixAlgebraKit.TruncationIntersection), :(MatrixAlgebraKit.TruncationMultiplets), :(TensorKit.Factorizations.TruncationSpace))
     @eval function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::$strat)
         # returning a GPUSectorVector wrecks things in truncate_{co}domain
         # because of scalar indexing
-        return Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated(values, strategy))
+        mask = MatrixAlgebraKit.findtruncated(values, strategy)
+        try
+            return Adapt.adapt(Vector, mask)
+        finally
+            mask isa GPUSectorVector && _free_scratch!(parent(mask))
+        end
     end
 end
 
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::MatrixAlgebraKit.TruncationByValue)
     atol = TensorKit.Factorizations.rtol_to_atol(values, strategy.p, strategy.atol, strategy.rtol)
     strategy′ = trunctol(; atol, strategy.by, strategy.keep_below)
-    return SectorDict(c => Adapt.adapt(Vector, MatrixAlgebraKit.findtruncated_svd(d, strategy′)) for (c, d) in pairs(values))
+    cs = collect(keys(values))
+    vals = map(cs) do c
+        d = TensorKit._blockview(values, c)
+        try
+            ind = MatrixAlgebraKit.findtruncated_svd(d, strategy′)
+            try
+                return Adapt.adapt(Vector, ind)
+            finally
+                ind isa AbstractGPUArray && GPUArrays.unsafe_free!(ind)
+            end
+        finally
+            TensorKit._release_blockview!(d)
+        end
+    end
+    return SectorDict(cs, vals)
 end
 
 function MatrixAlgebraKit.truncation_error!(values::GPUSectorVector, ind::AbstractVector{Bool})
@@ -202,7 +226,11 @@ end
 #-----------------------
 function TensorKit.scalar(t::TensorMap{T, S, 0, 0, <:AnyGPUArray}) where {T, S}
     inds = findall(!iszero, t.data)
-    return isempty(inds) ? zero(scalartype(t)) : @allowscalar @inbounds t.data[only(inds)]
+    try
+        return isempty(inds) ? zero(scalartype(t)) : @allowscalar @inbounds t.data[only(inds)]
+    finally
+        GPUArrays.unsafe_free!(inds)
+    end
 end
 
 # Device-side tree transformers
