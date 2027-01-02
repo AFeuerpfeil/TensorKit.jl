@@ -27,8 +27,14 @@ function ChainRulesCore.rrule(
             ipA = invperm(linearize(pA))
             pdA = TO.repartition(ipA, numout(A))
             TA = promote_add(ΔC, α)
-            _dA = tensoralloc_add(TA, ΔC, pdA, conjA, Val(false), TensorKit._pullback_allocator(ba))
-            _dA = tensoradd!(_dA, ΔC, pdA, conjA, conjA ? α : conj(α), Zero(), ba...)
+            alloc = TensorKit._pullback_allocator(ba)
+            _dA = tensoralloc_add(TA, ΔC, pdA, conjA, Val(false), alloc)
+            _dA = try
+                tensoradd!(_dA, ΔC, pdA, conjA, conjA ? α : conj(α), Zero(), ba...)
+            catch
+                TO.tensorfree!(_dA, alloc)
+                rethrow()
+            end
             projectA(_dA)
         end
         dα = if _needs_tangent(α)
@@ -94,17 +100,22 @@ function ChainRulesCore.rrule(
                     filter(x -> isdual(space(B, x)), pB[2])
                 ); copy = false
             )
+            alloc = TensorKit._pullback_allocator(ba)
             _dA = tensoralloc_contract(
-                TA, ΔC, pΔC, conjΔC, tB, reverse(pB), conjB′, ipA, Val(false),
-                TensorKit._pullback_allocator(ba)
+                TA, ΔC, pΔC, conjΔC, tB, reverse(pB), conjB′, ipA, Val(false), alloc
             )
-            _dA = tensorcontract!(
-                _dA,
-                ΔC, pΔC, conjΔC,
-                tB, reverse(pB), conjB′,
-                ipA,
-                conjA ? α : conj(α), Zero(), ba...
-            )
+            _dA = try
+                tensorcontract!(
+                    _dA,
+                    ΔC, pΔC, conjΔC,
+                    tB, reverse(pB), conjB′,
+                    ipA,
+                    conjA ? α : conj(α), Zero(), ba...
+                )
+            catch
+                TO.tensorfree!(_dA, alloc)
+                rethrow()
+            end
             projectA(_dA)
         end
         dB = @thunk let
@@ -120,17 +131,22 @@ function ChainRulesCore.rrule(
                     filter(x -> !isdual(space(A, x)), pA[2])
                 ); copy = false
             )
+            alloc = TensorKit._pullback_allocator(ba)
             _dB = tensoralloc_contract(
-                TB, tA, reverse(pA), conjA′, ΔC, pΔC, conjΔC, ipB, Val(false),
-                TensorKit._pullback_allocator(ba)
+                TB, tA, reverse(pA), conjA′, ΔC, pΔC, conjΔC, ipB, Val(false), alloc
             )
-            _dB = tensorcontract!(
-                _dB,
-                tA, reverse(pA), conjA′,
-                ΔC, pΔC, conjΔC,
-                ipB,
-                conjB ? α : conj(α), Zero(), ba...
-            )
+            _dB = try
+                tensorcontract!(
+                    _dB,
+                    tA, reverse(pA), conjA′,
+                    ΔC, pΔC, conjΔC,
+                    ipB,
+                    conjB ? α : conj(α), Zero(), ba...
+                )
+            catch
+                TO.tensorfree!(_dB, alloc)
+                rethrow()
+            end
             projectB(_dB)
         end
         dα = if _needs_tangent(α)
