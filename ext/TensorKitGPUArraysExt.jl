@@ -151,12 +151,16 @@ function MatrixAlgebraKit.findtruncated(
     end
 end
 
+_mask_to_host(mask::GPUSectorVector) = Adapt.adapt(Array, mask)
+_mask_to_host(ind::AbstractGPUArray) = Array(ind)
+_mask_to_host(x) = x
+
 function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::S) where {S <: MatrixAlgebraKit.TruncationStrategy}
     # returning a GPUSectorVector wrecks things in truncate_{co}domain
     # because of scalar indexing
     mask = MatrixAlgebraKit.findtruncated(values, strategy)
     try
-        return Adapt.adapt(Vector, mask)
+        return _mask_to_host(mask)
     finally
         mask isa GPUSectorVector && _free_scratch!(parent(mask))
     end
@@ -168,7 +172,7 @@ for strat in (:(MatrixAlgebraKit.TruncationByOrder), :(MatrixAlgebraKit.Truncati
         # because of scalar indexing
         mask = MatrixAlgebraKit.findtruncated(values, strategy)
         try
-            return Adapt.adapt(Vector, mask)
+            return _mask_to_host(mask)
         finally
             mask isa GPUSectorVector && _free_scratch!(parent(mask))
         end
@@ -184,7 +188,7 @@ function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::M
         try
             ind = MatrixAlgebraKit.findtruncated_svd(d, strategy′)
             try
-                return Adapt.adapt(Vector, ind)
+                return _mask_to_host(ind)
             finally
                 ind isa AbstractGPUArray && GPUArrays.unsafe_free!(ind)
             end
@@ -192,7 +196,7 @@ function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::M
             TensorKit._release_blockview!(d)
         end
     end
-    return SectorDict(cs, vals)
+    return SectorDict(c => v for (c, v) in zip(cs, vals))
 end
 
 function MatrixAlgebraKit.truncation_error!(values::GPUSectorVector, ind::AbstractVector{Bool})

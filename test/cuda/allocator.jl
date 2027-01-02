@@ -770,6 +770,10 @@ end
             for c in keys(r_cpu)
                 @test r_gpu[c] == r_cpu[c]
             end
+            @test !(r_gpu isa TensorKit.SectorVector{<:Any, <:Any, <:CuArray})
+            if r_gpu isa AbstractDict
+                @test all(v -> !(v isa CuArray), values(r_gpu))
+            end
         end
         CUDA.unsafe_free!(parent(sv))
 
