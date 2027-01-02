@@ -506,3 +506,18 @@ end
     planarcontract!(C5m, bt, ((1, 2), (3, 4)), bt2, ((1, 2), (3, 4)), ((1, 2), (3, 4)), 1.0, 0.0, TO.DefaultBackend(), TO.ManualAllocator())
     @test C5m ≈ C5ref
 end
+
+@timedtestset "Mismatched-sector \\ and / ignore unused singular blocks" begin
+    V1 = U1Space(0 => 2, 1 => 2)
+    V2 = U1Space(0 => 2)
+    t1 = zeros(Float64, V1 ← V1)
+    copy!(block(t1, U1Irrep(0)), [2.0 1.0; 0.0 3.0]) # sector 1 remains all-zero (singular)
+
+    t2 = randn(Float64, V1 ← V2)
+    tl = t1 \ t2
+    @test t1 * tl ≈ t2
+
+    t3 = randn(Float64, V2 ← V1)
+    tr = t3 / t1
+    @test tr * t1 ≈ t3
+end

@@ -601,8 +601,19 @@ function LinearAlgebra.pinv(t::AbstractTensorMap; kwargs...)
     T = float(scalartype(t))
     tpinv = similar(t, T, domain(t) ← codomain(t))
     # TODO: fix so that `rtol` used total tensor norm instead of per block
+    rel = blockview_releasable(t)
     _foreachblock(t, tpinv) do _, (b, bpinv)
-        copy!(bpinv, pinv(b; kwargs...))
+        b_in = rel ? copy(b) : b
+        try
+            p = pinv(b_in; kwargs...)
+            try
+                copy!(bpinv, p)
+            finally
+                _release_owned_storage!(p)
+            end
+        finally
+            b_in !== b && _release_owned_storage!(b_in)
+        end
     end
     return tpinv
 end
@@ -612,8 +623,15 @@ function Base.:(\)(t1::AbstractTensorMap, t2::AbstractTensorMap)
 
     T = float(promote_type(scalartype(t1), scalartype(t2)))
     t = similar(t1, T, domain(t1) ← domain(t2))
-    _foreachblock(t, t1, t2) do _, (b, b1, b2)
-        copy!(b, b1 \ b2)
+    for c in blocksectors(t)
+        with_blockviews(c, t, t1, t2) do _, (b, b1, b2)
+            x = b1 \ b2
+            try
+                copy!(b, x)
+            finally
+                _release_owned_storage!(x)
+            end
+        end
     end
     return t
 end
@@ -622,8 +640,15 @@ function Base.:(/)(t1::AbstractTensorMap, t2::AbstractTensorMap)
         throw(SpaceMismatch("non-matching domains in t1 / t2"))
     T = float(promote_type(scalartype(t1), scalartype(t2)))
     t = similar(t1, T, codomain(t1) ← codomain(t2))
-    _foreachblock(t, t1, t2) do _, (b, b1, b2)
-        copy!(b, b1 / b2)
+    for c in blocksectors(t)
+        with_blockviews(c, t, t1, t2) do _, (b, b1, b2)
+            x = b1 / b2
+            try
+                copy!(b, x)
+            finally
+                _release_owned_storage!(x)
+            end
+        end
     end
     return t
 end
@@ -638,8 +663,10 @@ function LinearAlgebra.sylvester(A::AbstractTensorMap, B::AbstractTensorMap, C::
     dom = codomain(B)
     T = float(promote_type(scalartype(A), scalartype(B), scalartype(C)))
     t = similar(C, T, cod ← dom)
-    _foreachblock(t, A, B, C) do _, (b, bA, bB, bC)
-        copy!(b, sylvester(bA, bB, bC))
+    for c in blocksectors(t)
+        with_blockviews(c, t, A, B, C) do _, (b, bA, bB, bC)
+            copy!(b, sylvester(bA, bB, bC))
+        end
     end
     return t
 end
@@ -719,8 +746,17 @@ function catdomain(t1::AbstractTensorMap{<:Any, S, N₁, 1}, t2::AbstractTensorM
     T = promote_type(scalartype(t1), scalartype(t2))
     t = similar(t1, T, codomain(t1) ← V)
     _foreachblock(t, t1, t2) do c, (b, b1, b2)
-        b[:, 1:dim(V1, c)] .= b1
-        b[:, dim(V1, c) .+ (1:dim(V2, c))] .= b2
+        d1 = dim(V1, c)
+        d2 = dim(V2, c)
+        v_left = @view b[:, 1:d1]
+        v_right = @view b[:, d1 .+ (1:d2)]
+        try
+            copy!(v_left, b1)
+            copy!(v_right, b2)
+        finally
+            _release_blockview!(v_left)
+            _release_blockview!(v_right)
+        end
     end
     return t
 end

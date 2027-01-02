@@ -756,6 +756,15 @@ end
     CUDA.allowscalar(false)
     let V = U1Space(0 => 12, 1 => 10, -1 => 8)
         sv = TensorKit.SectorVector(CUDA.rand(Float64, reduceddim(V)), TensorKit.diagonalblockstructure(V ← V))
+        # Sort each sector descending to match `findtruncated_svd`'s sorted singular-value contract
+        for c in keys(sv)
+            b = TensorKit._blockview(sv, c)
+            try
+                sort!(b; rev = true)
+            finally
+                TensorKit._release_blockview!(b)
+            end
+        end
         sv_cpu = TensorKit.SectorVector(Array(parent(sv)), sv.structure)
         cutoff = 0.2
         for strat in (
@@ -802,6 +811,29 @@ end
         @test t1.data.data.rc.count[] == 1 && t2.data.data.rc.count[] == 1 && tl.data.data.rc.count[] == 1
         @test Array(tl.data) ≈ (t1_cpu \ t2_cpu).data
         TO.tensorfree!(tl, cu_alloc)
+
+        # Mismatched-sector `\` and `/` on GPU ignore unused singular blocks
+        let Vm1 = U1Space(0 => 2, 1 => 2), Vm2 = U1Space(0 => 2)
+            tm1 = TensorMap(CUDA.zeros(Float64, dim(Vm1 ← Vm1)), Vm1 ← Vm1)
+            bm0 = TensorKit._blockview(tm1, U1Irrep(0))
+            try
+                copy!(bm0, [2.0 1.0; 0.0 3.0]) # sector 1 stays all-zero (singular)
+            finally
+                TensorKit._release_blockview!(bm0)
+            end
+            tm2 = TensorMap(CUDA.randn(Float64, dim(Vm1 ← Vm2)), Vm1 ← Vm2)
+            tml = tm1 \ tm2
+            @test tm1.data.data.rc.count[] == 1 && tm2.data.data.rc.count[] == 1 && tml.data.data.rc.count[] == 1
+            @test Array((tm1 * tml).data) ≈ Array(tm2.data)
+            TO.tensorfree!(tml, cu_alloc); TO.tensorfree!(tm2, cu_alloc)
+
+            tm3 = TensorMap(CUDA.randn(Float64, dim(Vm2 ← Vm1)), Vm2 ← Vm1)
+            tmr = tm3 / tm1
+            @test tm1.data.data.rc.count[] == 1 && tm3.data.data.rc.count[] == 1 && tmr.data.data.rc.count[] == 1
+            @test Array((tmr * tm1).data) ≈ Array(tm3.data)
+            TO.tensorfree!(tmr, cu_alloc); TO.tensorfree!(tm3, cu_alloc)
+            TO.tensorfree!(tm1, cu_alloc)
+        end
 
         tr = t1 / t2
         @test t1.data.data.rc.count[] == 1 && t2.data.data.rc.count[] == 1 && tr.data.data.rc.count[] == 1

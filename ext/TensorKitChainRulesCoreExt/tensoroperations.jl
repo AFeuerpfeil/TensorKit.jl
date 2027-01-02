@@ -173,18 +173,24 @@ function ChainRulesCore.rrule(
         dA = @thunk let
             ip = invperm((linearize(p)..., q[1]..., q[2]...))
             pdA = TO.repartition(ip, numout(A))
+            pE = ((), TO.trivialpermutation(TO.numind(q)))
+            pΔC = (TO.trivialpermutation(TO.numind(p)), ())
+            TA = promote_scale(ΔC, α)
+            alloc = TensorKit._pullback_allocator(ba)
+            S = TensorKit.check_spacetype(ΔC, A)
+            M = TensorKit.promote_storagetype(
+                TensorKit.promote_permute(TA, sectortype(S)), ΔC, A
+            )
+            TT = tensormaptype(S, numout(A), numin(A), M)
+            VΔC = TO.tensoradd_structure(ΔC, pΔC, conjA)
+            VE = TensorKit._select_conj(TO.tensoradd_structure(A, q, conjA), pE, conjA)
+            VdA = permute(TensorKit.compose(VΔC, VE), pdA)
+            dA′ = TO.tensoralloc(TT, VdA, Val(false), alloc)
             _dA = TensorKit._with_pullback_temp(
-                scalartype(A), A, q, conjA, TensorKit._pullback_allocator(ba)
+                scalartype(A), A, q, conjA, alloc
             ) do E
                 one!(E)
                 twist!(E, filter(x -> !isdual(space(E, x)), codomainind(E)))
-                pE = ((), TO.trivialpermutation(TO.numind(q)))
-                pΔC = (TO.trivialpermutation(TO.numind(p)), ())
-                TA = promote_scale(ΔC, α)
-                dA′ = tensoralloc_contract(
-                    TA, ΔC, pΔC, conjA, E, pE, conjA, pdA, Val(false),
-                    TensorKit._pullback_allocator(ba)
-                )
                 return tensorproduct!(
                     dA′, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
                 )

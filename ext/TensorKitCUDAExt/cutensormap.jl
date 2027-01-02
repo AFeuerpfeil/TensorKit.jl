@@ -128,7 +128,7 @@ end
 
 # Note: `TensorKit._has_releasable_storage(::AnyGPUVector) = true` is defined in `TensorKitGPUArraysExt`.
 
-@inline function TensorKit._release_owned_storage!(d::CuVector)
+@inline function TensorKit._release_owned_storage!(d::CuArray)
     # Mirror `KrylovKitCUDAExt._free_owned_cuarray!`: free only when `d` is live,
     # non-empty, starts at offset 0, spans its full backing allocation, and is the sole
     # owner (`rc == 1`). Never frees derived/offset views (e.g. `StridedBasis` columns,

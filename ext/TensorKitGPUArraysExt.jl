@@ -162,7 +162,11 @@ function MatrixAlgebraKit.findtruncated_svd(values::GPUSectorVector, strategy::S
     try
         return _mask_to_host(mask)
     finally
-        mask isa GPUSectorVector && _free_scratch!(parent(mask))
+        if mask isa GPUSectorVector
+            _free_scratch!(parent(mask))
+        elseif mask isa AbstractGPUArray
+            GPUArrays.unsafe_free!(mask)
+        end
     end
 end
 
@@ -174,7 +178,11 @@ for strat in (:(MatrixAlgebraKit.TruncationByOrder), :(MatrixAlgebraKit.Truncati
         try
             return _mask_to_host(mask)
         finally
-            mask isa GPUSectorVector && _free_scratch!(parent(mask))
+            if mask isa GPUSectorVector
+                _free_scratch!(parent(mask))
+            elseif mask isa AbstractGPUArray
+                GPUArrays.unsafe_free!(mask)
+            end
         end
     end
 end
@@ -233,7 +241,7 @@ function TensorKit.scalar(t::TensorMap{T, S, 0, 0, <:AnyGPUArray}) where {T, S}
     try
         return isempty(inds) ? zero(scalartype(t)) : @allowscalar @inbounds t.data[only(inds)]
     finally
-        GPUArrays.unsafe_free!(inds)
+        inds isa AbstractGPUArray && GPUArrays.unsafe_free!(inds)
     end
 end
 
