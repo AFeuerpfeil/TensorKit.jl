@@ -27,8 +27,7 @@ function ChainRulesCore.rrule(
             ipA = invperm(linearize(pA))
             pdA = TO.repartition(ipA, numout(A))
             TA = promote_add(ΔC, α)
-            # TODO: allocator
-            _dA = tensoralloc_add(TA, ΔC, pdA, conjA, Val(false))
+            _dA = tensoralloc_add(TA, ΔC, pdA, conjA, Val(false), TensorKit._pullback_allocator(ba))
             _dA = tensoradd!(_dA, ΔC, pdA, conjA, conjA ? α : conj(α), Zero(), ba...)
             projectA(_dA)
         end
@@ -96,7 +95,8 @@ function ChainRulesCore.rrule(
                 ); copy = false
             )
             _dA = tensoralloc_contract(
-                TA, ΔC, pΔC, conjΔC, tB, reverse(pB), conjB′, ipA, Val(false)
+                TA, ΔC, pΔC, conjΔC, tB, reverse(pB), conjB′, ipA, Val(false),
+                TensorKit._pullback_allocator(ba)
             )
             _dA = tensorcontract!(
                 _dA,
@@ -121,7 +121,8 @@ function ChainRulesCore.rrule(
                 ); copy = false
             )
             _dB = tensoralloc_contract(
-                TB, tA, reverse(pA), conjA′, ΔC, pΔC, conjΔC, ipB, Val(false)
+                TB, tA, reverse(pA), conjA′, ΔC, pΔC, conjΔC, ipB, Val(false),
+                TensorKit._pullback_allocator(ba)
             )
             _dB = tensorcontract!(
                 _dB,
@@ -180,8 +181,10 @@ function ChainRulesCore.rrule(
                 pE = ((), TO.trivialpermutation(TO.numind(q)))
                 pΔC = (TO.trivialpermutation(TO.numind(p)), ())
                 TA = promote_scale(ΔC, α)
-                # TODO: allocator
-                dA′ = tensoralloc_contract(TA, ΔC, pΔC, conjA, E, pE, conjA, pdA, Val(false))
+                dA′ = tensoralloc_contract(
+                    TA, ΔC, pΔC, conjA, E, pE, conjA, pdA, Val(false),
+                    TensorKit._pullback_allocator(ba)
+                )
                 return tensorproduct!(
                     dA′, ΔC, pΔC, conjA, E, pE, conjA, pdA, conjA ? α : conj(α), Zero(), ba...
                 )
