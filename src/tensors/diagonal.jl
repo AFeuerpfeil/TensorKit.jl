@@ -258,13 +258,14 @@ function permute(
         return DiagonalTensorMap(copy ? Base.copy(d.data) : d.data, dual(d.domain))
 
     d′ = typeof(d)(undef, dual(d.domain))
-    rel′ = _blockview_releasable(d′)
+    hd′ = _blockview_handle(d′)
+    rel′ = _handle_releasable(hd′)
     if FusionStyle(sectortype(d)) === UniqueFusion()
         _foreachblock(d) do c, (b,)
             f = only(fusiontrees(codomain(d), c))
             (f′, _), coeff = permute((f, f), (p₁, p₂))
             c′ = f′.coupled
-            b′ = _blockview(d′, c′)
+            b′ = _blockview_from_handle(hd′, c′)
             try
                 scale!(b′, b, coeff)
             finally
@@ -272,14 +273,15 @@ function permute(
             end
         end
     else
-        rel = _blockview_releasable(d)
+        hd = _blockview_handle(d)
+        rel = _handle_releasable(hd)
         for src in fusionblocks(d)
             dst, U = permute(src, (p₁, p₂))
             c = only(fusiontrees(src))[1].coupled
             c′ = only(fusiontrees(dst))[1].coupled
-            b = _blockview(d, c)
+            b = _blockview_from_handle(hd, c)
             try
-                b′ = _blockview(d′, c′)
+                b′ = _blockview_from_handle(hd′, c′)
                 try
                     scale!(b′, b, only(U))
                 finally
@@ -305,13 +307,14 @@ function LinearAlgebra.transpose(
         return DiagonalTensorMap(copy ? Base.copy(d.data) : d.data, dual(d.domain))
 
     d′ = typeof(d)(undef, dual(d.domain))
-    rel′ = _blockview_releasable(d′)
+    hd′ = _blockview_handle(d′)
+    rel′ = _handle_releasable(hd′)
     if FusionStyle(sectortype(d)) === UniqueFusion()
         _foreachblock(d) do c, (b,)
             f = only(fusiontrees(codomain(d), c))
             (f′, _), coeff = transpose((f, f), (p₁, p₂))
             c′ = f′.coupled
-            b′ = _blockview(d′, c′)
+            b′ = _blockview_from_handle(hd′, c′)
             try
                 scale!(b′, b, coeff)
             finally
@@ -319,14 +322,15 @@ function LinearAlgebra.transpose(
             end
         end
     else
-        rel = _blockview_releasable(d)
+        hd = _blockview_handle(d)
+        rel = _handle_releasable(hd)
         for src in fusionblocks(d)
             dst, U = transpose(src, (p₁, p₂))
             c = only(fusiontrees(src))[1].coupled
             c′ = only(fusiontrees(dst))[1].coupled
-            b = _blockview(d, c)
+            b = _blockview_from_handle(hd, c)
             try
-                b′ = _blockview(d′, c′)
+                b′ = _blockview_from_handle(hd′, c′)
                 try
                     scale!(b′, b, only(U))
                 finally
